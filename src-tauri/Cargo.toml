@@ -35,4 +35,11 @@ mdns-sd = "0.21.7"
 local-ip-address = "0.6.13"
 gethostname = "1.1.0"
 
+# Parser: kill the Python process together with anything it started
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 

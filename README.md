@@ -38,6 +38,60 @@
 - 📏 **Configurable Display Limit**: Set the terminal's rolling line buffer from 1,000 to 100,000 lines; auto-scroll keeps following once the cap is reached.
 - ⌨️ **Keyboard Shortcuts**: Press `?` for a full shortcut reference. Shift+Enter / Shift+Click to send without line ending.
 - 🛡️ **Crash Resilient**: Error boundaries prevent a component crash from taking down the whole application.
+- 🐍 **Live Python Parser**: Run your own Python `parse()` function on every received line and see its output in the log as clearly marked `PARSED` lines. Works with serial and remote connections.
+
+---
+
+## 🐍 Live Python Parser
+
+The **PARSER** button (next to SETTINGS) opens a script editor. You can edit it only while disconnected.
+
+1. Write or paste a script that defines `parse(line, raw)`. The editor starts with a commented example.
+2. Tick **Enable parser** and press **Save**.
+3. Connect. The parser starts before the port opens, and the status bar shows `PARSER ON`.
+
+ORYX runs one Python process per connection and passes it every received line, split the same way the terminal splits it (EOL and break settings). It stops the process when you disconnect.
+
+### The `parse()` contract
+
+```python
+def parse(line: str, raw: bytes) -> str | list[str] | None:
+    ...
+```
+
+- `line`: the decoded text line, including its line ending (e.g. `"\r\n"`).
+- `raw`: the exact bytes received, for binary or hex protocols.
+- Return a string to log one line, a list of strings for several lines, or `None` / `""` to log nothing.
+- Optional: define `setup()`, which runs once when you connect. Globals keep their values between lines, which is useful for reassembling frames that span several lines.
+- `print()` output appears in the log as amber `[PARSER]` lines, which is handy for debugging.
+
+### Example
+
+```python
+def parse(line, raw):
+    line = line.strip()
+    if line.startswith("TEMP:"):
+        # "TEMP:23.5,HUM:40" -> "Temperature 23.5 °C, humidity 40 %"
+        f = dict(part.split(":", 1) for part in line.split(","))
+        return f"Temperature {f['TEMP']} °C, humidity {f.get('HUM', '?')} %"
+    if raw[:1] == b"\x02":
+        return f"STX frame: {raw.hex(' ')}"
+    return None
+```
+
+### Good to know
+
+- **Python 3 is required.** ORYX looks for `py -3`, `python` and `python3` on Windows, and for `python3` and `python` on Linux and macOS. You can also enter an interpreter path in the Parser window. **Detect** shows the version it found.
+- **Run test** runs the script once on a sample line (text with escapes such as `\r\n`, or hex). It uses the same mechanism as a live session and needs no connection.
+- **Show raw lines** off: only parsed output and errors are displayed. Raw lines are still written to the log file.
+- If the script has a syntax error, has no `parse()`, or Python is not installed, ORYX reports it and connects without parsing.
+- An exception inside `parse()` shows a red error line; click **ERROR ▾** to see the traceback. The parser keeps running. At most 10 errors per second are shown, and ORYX reports how many more were hidden.
+- One `parse()` call can log at most 200 lines of up to 4,000 characters each; longer output is cut off with a note.
+- Output that bypasses `print()` (`sys.__stdout__`, `os.write(1, …)`, C extensions, child processes) also appears as `[PARSER]` messages and can't disturb the parser.
+- Relative file paths in your script (e.g. `open("data.csv")`) are relative to your home folder.
+- When the parser stops, ORYX also ends any programs your script started (for example with `subprocess`).
+- If the parser can't keep up, ORYX skips lines instead of slowing the terminal and warns how many were skipped. A `parse()` call that takes more than 1 s logs a warning. After 5 s the parser is stopped, and the connection stays open.
+- In the log file, parsed lines are tagged `PRS`, errors `ERR` (with the traceback indented below) and parser messages `WRN`. Copying selected lines marks them as `[PARSED]` or `[PARSER ERROR]`. The search results panel has a **PARSED** filter.
 
 ---
 

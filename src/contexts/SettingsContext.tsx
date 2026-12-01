@@ -1,4 +1,5 @@
 import { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import { DEFAULT_PARSER_SCRIPT } from '../utils/parserTemplate';
 
 export type ViewMode = 'text' | 'hex' | 'bin' | 'dec' | 'oct' | 'char';
 export type BreakMode = 'none' | 'chunk' | 'bytes' | 'timeout';
@@ -51,6 +52,12 @@ interface SettingsContextType {
     // Reconnect
     autoReconnect: boolean; setAutoReconnect: (v: boolean) => void;
     reconnectTimeoutSec: number; setReconnectTimeoutSec: (v: number) => void;
+    // Live Python parser
+    parserScript: string; setParserScript: (v: string) => void;
+    parserEnabled: boolean; setParserEnabled: (v: boolean) => void;
+    parserShowRaw: boolean; setParserShowRaw: (v: boolean) => void;
+    /** Interpreter path; '' = auto-detect */
+    parserPython: string; setParserPython: (v: string) => void;
 }
 
 const SettingsContext = createContext<SettingsContextType | null>(null);
@@ -107,6 +114,11 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     const [autoReconnect, setAutoReconnect] = useState(getSaved('oryx_autoReconnect', true));
     const [reconnectTimeoutSec, setReconnectTimeoutSec] = useState(getSaved('oryx_reconnectTimeoutSec', 0));
 
+    const [parserScript, setParserScript] = useState<string>(getSaved('oryx_parserScript', DEFAULT_PARSER_SCRIPT));
+    const [parserEnabled, setParserEnabled] = useState(getSaved('oryx_parserEnabled', false));
+    const [parserShowRaw, setParserShowRaw] = useState(getSaved('oryx_parserShowRaw', true));
+    const [parserPython, setParserPython] = useState<string>(getSaved('oryx_parserPython', ''));
+
     // Apply theme class to <html>
     useEffect(() => {
         document.documentElement.classList.toggle('dark', theme === 'dark');
@@ -149,11 +161,15 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
             oryx_selectedPort: selectedPort,
             oryx_autoReconnect: autoReconnect,
             oryx_reconnectTimeoutSec: reconnectTimeoutSec,
+            oryx_parserScript: parserScript,
+            oryx_parserEnabled: parserEnabled,
+            oryx_parserShowRaw: parserShowRaw,
+            oryx_parserPython: parserPython,
         };
         for (const [key, value] of Object.entries(settings)) {
             localStorage.setItem(key, JSON.stringify(value));
         }
-    }, [autoScroll, alwaysOnTop, viewMode, showMacros, macroWidth, showTimestamp, showEol, maxLines, eolSequence, breakMode, breakAfterBytesCount, breakBeforeSequenceValue, breakBeforeSequenceEnabled, breakAfterSequenceValue, breakAfterSequenceEnabled, breakAfterTimeoutMs, dataBits, stopBits, parity, flowControl, invertRts, invertDtr, invertCts, invertDsr, invertCd, invertRi, rs485PreDelayMs, rs485PostDelayMs, halfDuplexPreDelayMs, halfDuplexPostDelayMs, selectedPort, autoReconnect, reconnectTimeoutSec]);
+    }, [autoScroll, alwaysOnTop, viewMode, showMacros, macroWidth, showTimestamp, showEol, maxLines, eolSequence, breakMode, breakAfterBytesCount, breakBeforeSequenceValue, breakBeforeSequenceEnabled, breakAfterSequenceValue, breakAfterSequenceEnabled, breakAfterTimeoutMs, dataBits, stopBits, parity, flowControl, invertRts, invertDtr, invertCts, invertDsr, invertCd, invertRi, rs485PreDelayMs, rs485PostDelayMs, halfDuplexPreDelayMs, halfDuplexPostDelayMs, selectedPort, autoReconnect, reconnectTimeoutSec, parserScript, parserEnabled, parserShowRaw, parserPython]);
 
     const value: SettingsContextType = {
         viewMode, setViewMode, theme, setTheme,
@@ -178,6 +194,8 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         selectedPort, setSelectedPort,
         logPath, setLogPath, isLogging, setIsLogging,
         autoReconnect, setAutoReconnect, reconnectTimeoutSec, setReconnectTimeoutSec,
+        parserScript, setParserScript, parserEnabled, setParserEnabled,
+        parserShowRaw, setParserShowRaw, parserPython, setParserPython,
     };
 
     return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;

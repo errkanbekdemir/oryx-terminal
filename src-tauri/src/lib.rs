@@ -2,6 +2,7 @@ use tauri::Builder;
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 
+mod parser_runner;
 mod remote_bridge;
 mod serial_manager;
 
@@ -94,6 +95,7 @@ pub fn run() {
             active_baud: Arc::new(AtomicU64::new(0)),
         })
         .manage(remote_bridge::BridgeState::default())
+        .manage(parser_runner::ParserState::default())
         .invoke_handler(tauri::generate_handler![
             serial_manager::list_ports,
             serial_manager::open_port,
@@ -122,9 +124,22 @@ pub fn run() {
             remote_bridge::new_share_token,
             remote_bridge::connect_remote,
             remote_bridge::discover_shares,
+            parser_runner::parser_detect,
+            parser_runner::parser_start,
+            parser_runner::parser_feed,
+            parser_runner::parser_stop,
+            parser_runner::parser_status,
+            parser_runner::parser_test,
             set_always_on_top,
             open_log_folder,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Don't leave the parser's Python process running after the app
+            if let tauri::RunEvent::Exit = event {
+                use tauri::Manager;
+                app.state::<parser_runner::ParserState>().kill_now();
+            }
+        });
 }
