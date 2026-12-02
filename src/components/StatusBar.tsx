@@ -156,8 +156,10 @@ export function StatusBar({
 
     // ─── The eight logical groups, each an atomic unit for reflow ──────────
 
-    const connectionGroup = (
-        <div className={`flex items-center gap-2 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide border transition-all ${isReconnecting
+    // `compact` is the narrowest the label may get: the fit test measures
+    // that, so a long port name is truncated before the bar gives up a row.
+    const connection = (compact: boolean) => (
+        <div className={`flex items-center gap-2 min-w-0 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide border transition-all ${isReconnecting
             ? 'text-amber-700 dark:text-amber-400 bg-amber-500/10 border-amber-200 dark:border-amber-900/30'
             : isConnected
                 ? 'text-green-700 dark:text-green-400 bg-green-500/10 border-green-200 dark:border-green-900/30'
@@ -165,10 +167,10 @@ export function StatusBar({
             }`}>
             {isReconnecting
                 ? <RefreshCw size={10} className="animate-spin text-amber-500" />
-                : <span className={`w-1.5 h-1.5 rounded-full ${isConnected ? 'bg-green-500 animate-pulse' : 'bg-gray-400'}`} />
+                : <span className={`w-1.5 h-1.5 shrink-0 rounded-full ${isConnected ? 'bg-green-500 animate-pulse' : 'bg-gray-400'}`} />
             }
             {remoteLabel && <Globe size={10} className="shrink-0" />}
-            <span className="truncate max-w-[220px]" title={remoteLabel ? `Remote (encrypted): ${remoteLabel}` : undefined}>
+            <span className={`truncate min-w-0 ${compact ? 'max-w-[110px]' : 'max-w-[220px]'}`} title={remoteLabel ? `Remote (encrypted): ${remoteLabel}` : isConnected ? selectedPort : undefined}>
                 {isReconnecting
                     ? `Reconnecting ${reconnectElapsed}s${reconnectTimeoutSec > 0 ? `/${reconnectTimeoutSec}s` : ''}...`
                     : isConnected ? (remoteLabel ?? selectedPort) : 'Disconnected'
@@ -178,7 +180,7 @@ export function StatusBar({
     );
 
     const uartConfigGroup = (
-        <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-blue-500/5 dark:bg-blue-500/10 border border-blue-200/50 dark:border-blue-900/20">
+        <div className="flex items-center shrink-0 gap-1.5 px-2 py-0.5 rounded-md bg-blue-500/5 dark:bg-blue-500/10 border border-blue-200/50 dark:border-blue-900/20">
             <span className="text-[10px] font-bold text-blue-700 dark:text-blue-400 leading-none">
                 {getConfigShorthand()}
             </span>
@@ -190,7 +192,7 @@ export function StatusBar({
     );
 
     const outputSignalsGroup = (
-        <div className="flex items-center gap-px">
+        <div className="flex items-center shrink-0 gap-px">
             <ModemLed
                 label="RTS"
                 on={rts && !rtsOwned}
@@ -210,7 +212,7 @@ export function StatusBar({
     );
 
     const inputSignalsGroup = (
-        <div className="flex items-center gap-px">
+        <div className="flex items-center shrink-0 gap-px">
             <ModemLed
                 label="CTS"
                 on={!!modemLines?.cts}
@@ -349,9 +351,9 @@ export function StatusBar({
     // (uniform spacing, no internal stretch) — the only flexible space in the
     // whole bar lives between these two, never between individual controls.
 
-    const leftSectionGroup = (
-        <div className="flex items-center gap-3">
-            {connectionGroup}
+    const leftSection = (compact: boolean) => (
+        <div className="flex items-center gap-3 min-w-0">
+            {connection(compact)}
             <Divider />
             {uartConfigGroup}
             <Divider />
@@ -362,7 +364,7 @@ export function StatusBar({
     );
 
     const rightSectionGroup = (
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 shrink-0">
             {viewGroup}
             <Divider />
             {autoGroup}
@@ -383,14 +385,14 @@ export function StatusBar({
         // exactly these two atomic sections apart, with each section's own
         // internal spacing staying fixed (gap-3 above), never stretched.
         rows = [
-            <div key="row1" className={`${rowClass} justify-between`}>
-                {leftSectionGroup}
+            <div key="row1" className={`${rowClass} justify-between gap-4`}>
+                {leftSection(false)}
                 {rightSectionGroup}
             </div>,
         ];
     } else if (layout === 'medium') {
         rows = [
-            <div key="row1" className={`${rowClass} gap-3`}>{leftSectionGroup}</div>,
+            <div key="row1" className={`${rowClass} gap-3`}>{leftSection(false)}</div>,
             <div key="row2" className={`${rowClass} gap-3`}>
                 {viewGroup}
                 <Divider />
@@ -406,7 +408,7 @@ export function StatusBar({
     } else {
         rows = [
             <div key="row1" className={`${rowClass} gap-3`}>
-                {connectionGroup}
+                {connection(false)}
                 <Divider />
                 {uartConfigGroup}
             </div>,
@@ -440,7 +442,7 @@ export function StatusBar({
             ref={containerRef}
             className="relative flex flex-col px-4 py-1 bg-white dark:bg-[#1a1c20] border-t border-gray-200 dark:border-[#303339] text-gray-600 dark:text-gray-400 select-none z-30 transition-colors duration-200"
         >
-            <div ref={leftProbeRef} className={probeClass} aria-hidden="true">{leftSectionGroup}</div>
+            <div ref={leftProbeRef} className={probeClass} aria-hidden="true">{leftSection(true)}</div>
             <div ref={rightProbeRef} className={probeClass} aria-hidden="true">{rightSectionGroup}</div>
 
             {rows}
