@@ -220,14 +220,23 @@ fn open_serial(params: &RawParams, mode: FlowMode) -> Result<Box<dyn SerialPort>
     let sb = parse_stop_bits(params.stop_bits)?;
     let pa = parse_parity(&params.parity)?;
 
-    let port = serialport::new(&params.port_name, params.baud_rate)
-        .timeout(Duration::from_millis(10))
-        .data_bits(db)
-        .stop_bits(sb)
-        .parity(pa)
-        .flow_control(mode.driver_flow())
-        .open()
-        .map_err(|e| e.to_string())?;
+    let open = |baud: u32| {
+        serialport::new(&params.port_name, baud)
+            .timeout(Duration::from_millis(10))
+            .data_bits(db)
+            .stop_bits(sb)
+            .parity(pa)
+            .flow_control(mode.driver_flow())
+            .open()
+    };
+    let port = match open(params.baud_rate) {
+        Ok(port) => port,
+        // macOS refuses to set a baud rate on a pseudo-terminal (socat or
+        // script-made virtual ports) with ENOTTY "Not a typewriter"; the
+        // serialport crate skips that step when asked for baud 0.
+        Err(e) if cfg!(target_os = "macos") => open(0).map_err(|_| e.to_string())?,
+        Err(e) => return Err(e.to_string()),
+    };
 
     // Discard whatever the driver buffered while the port was closed —
     // otherwise a (re)connect dumps the whole stale backlog into the terminal.
@@ -995,4 +1004,37 @@ pub fn write_to_file(path: String, data: Vec<u8>) -> Result<(), String> {
     let mut file = OpenOptions::new().create(true).write(true).truncate(true).open(&path).map_err(|e| e.to_string())?;
     file.write_all(&data).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// A virtual port (pty) must open at an ordinary baud rate and pass data.
+    #[test]
+    fn opens_pseudo_terminal() {
+        let (mut master, slave) = serialport::TTYPort::pair().expect("pty pair");
+        let params = RawParams {
+            port_name: slave.name().expect("slave path"),
+            baud_rate: 115_200,
+            data_bits: 8,
+            stop_bits: 1,
+            parity: "none".into(),
+            flow_control: "none".into(),
+        };
+        drop(slave);
+        let mut port = open_serial(&params, FlowMode::None).expect("open pty");
+        master.write_all(b"hello").unwrap();
+        let mut buf = [0u8; 16];
+        let mut got = Vec::new();
+        for _ in 0..50 {
+            if let Ok(n) = port.read(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+            }
+            if got.len() >= 5 {
+                break;
+            }
+        }
+        assert_eq!(got, b"hello");
+    }
 }
