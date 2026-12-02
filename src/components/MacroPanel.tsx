@@ -187,7 +187,7 @@ export function MacroPanel({ onRun, isConnected }: MacroPanelProps) {
                 setImportConfirm({ macros: valid, count: valid.length });
             } catch (error) {
                 console.error('Failed to import macros', error);
-                setImportError('Failed to parse macro file.');
+                setImportError(`"${file.name}" is not valid JSON: ${(error as Error).message}`);
             }
             // Clear input so same file can be selected again
             if (fileInputRef.current) fileInputRef.current.value = '';
