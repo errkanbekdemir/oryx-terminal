@@ -2,9 +2,10 @@
 """
 Feeds ORYX a realistic-looking device stream for screenshots and demo videos.
 
-It plays a small "sensor node": a boot banner, periodic coloured log lines,
-an occasional warning/error, and answers to commands typed in ORYX
-(help, status, temp, led on, led off, stream on, stream off, reboot).
+It plays a small "sensor node". It stays silent until ORYX sends a command:
+"start" prints a boot banner and begins a coloured log stream (with an
+occasional warning/error); "stream off" / "stream on" pause and resume it.
+Other commands: status, temp, led on, led off, reboot, help.
 
 Without hardware (macOS / Linux) — the script opens a virtual port:
 
@@ -18,7 +19,8 @@ With hardware — two adapters wired TX<->RX, or any port ORYX can listen to:
     python3 scripts/demo_feed.py --port COM7                        (Windows)
 
 Options: --baud 115200, --speed 0.5 (half speed), --lines 20 (pause after 20
-lines), --hex (binary frames for the Hex view), --no-color.
+lines), --autostart (stream without waiting for a command), --hex (binary
+frames for the Hex view; begin with 'stream on'), --no-color.
 """
 import argparse
 import os
@@ -93,14 +95,16 @@ class SerialLink:
 
 
 class Device:
-    def __init__(self, link, color: bool, speed: float, lines: int = 0):
+    def __init__(self, link, color: bool, speed: float, lines: int = 0, autostart: bool = False):
         self.link, self.color, self.speed = link, color, speed
-        self.streaming = True
+        self.streaming = autostart  # otherwise silent until 'start' / 'stream on'
+        self.lines_limit = lines
         self.auto_stop = lines  # stop the stream by itself after this many lines (0 = never)
         self.start = time.monotonic()
         self.led = False
         self.temp, self.hum, self.vbat = 24.6, 41.0, 3.92
         self.packets = 0
+        self.tick = 0
         self.rx = b""
 
     def paint(self, code: str, text: str) -> str:
@@ -131,7 +135,7 @@ class Device:
     def command(self, cmd: str):
         ok = self.paint(GREEN + BOLD, "OK")
         if cmd == "help":
-            self.line(self.paint(CYAN, "Commands: help, status, temp, led on, led off, stream on, stream off, reboot"))
+            self.line(self.paint(CYAN, "Commands: start, stream on, stream off, status, temp, led on, led off, reboot, help"))
         elif cmd == "status":
             self.line(f"{ok} uptime={time.monotonic() - self.start:.0f}s led={'on' if self.led else 'off'} "
                       f"packets={self.packets} vbat={self.vbat:.2f}V")
@@ -140,6 +144,10 @@ class Device:
         elif cmd in ("led on", "led off"):
             self.led = cmd.endswith("on")
             self.line(f"{ok} led {'on' if self.led else 'off'}")
+        elif cmd == "start":
+            # Boot banner, then the log stream
+            self.boot()
+            self.streaming, self.auto_stop, self.tick = True, self.lines_limit, 0
         elif cmd in ("stream on", "stream off"):
             self.streaming = cmd.endswith("on")
             self.auto_stop = 0
@@ -170,17 +178,18 @@ class Device:
             self.log(tag, code, text)
 
     def run_text(self):
-        self.boot()
-        tick = 0
+        if self.streaming:
+            self.boot()
         while True:
             self.sleep(random.uniform(0.25, 0.6))
             if not self.streaming:
                 continue  # quiet, but still answering commands
-            if self.auto_stop and tick >= self.auto_stop:
+            if self.auto_stop and self.tick >= self.auto_stop:
                 self.streaming = False
                 self.log("INFO", GREEN, "stream paused — send 'stream on' to resume")
                 continue
-            tick += 1
+            self.tick += 1
+            tick = self.tick
             self.temp += random.uniform(-0.15, 0.17)
             self.hum += random.uniform(-0.4, 0.4)
             self.vbat = max(3.3, self.vbat - 0.0005)
@@ -202,6 +211,8 @@ class Device:
         seq = 0
         while True:
             self.sleep(random.uniform(0.15, 0.4))
+            if not self.streaming:
+                continue
             payload = bytes([0x10, int(self.temp * 2) & 0xFF, int(self.hum) & 0xFF]) + os.urandom(random.randint(2, 9))
             self.temp += random.uniform(-0.15, 0.17)
             frame = bytes([0xAA, 0x55, seq & 0xFF, len(payload)]) + payload
@@ -222,6 +233,8 @@ def main():
     p.add_argument("--speed", type=float, default=1.0, help="speed multiplier, e.g. 2 for twice as fast")
     p.add_argument("--lines", type=int, default=0,
                    help="pause the stream by itself after this many log lines (resume with 'stream on')")
+    p.add_argument("--autostart", action="store_true",
+                   help="start streaming right away instead of waiting for 'start' / 'stream on'")
     p.add_argument("--hex", action="store_true", help="send binary frames instead of text (for the Hex view)")
     p.add_argument("--no-color", action="store_true", help="plain text, no ANSI colours")
     args = p.parse_args()
@@ -234,9 +247,11 @@ def main():
             sys.exit("Virtual ports need macOS or Linux — on Windows pass --port COMx")
         link = PtyLink(args.link)
         print(f"Virtual port ready:  {link.name}\nIn ORYX, type that path into the port box and Connect (any baud rate).")
+    if not args.autostart:
+        print("Silent until ORYX sends a command:  start  (boot banner + stream)  or  stream on")
     print("Ctrl+C to stop.")
 
-    device = Device(link, not args.no_color, args.speed, args.lines)
+    device = Device(link, not args.no_color, args.speed, args.lines, args.autostart)
     try:
         device.run_hex() if args.hex else device.run_text()
     except KeyboardInterrupt:
