@@ -49,14 +49,25 @@ class PtyLink:
                 print(f"(could not create {link}: {e.strerror} — using the device name instead)")
         os.set_blocking(self.master, False)
         self.name = path
+        self.pending = b""
 
     def write(self, data: bytes):
-        try:
-            os.write(self.master, data)
-        except BlockingIOError:
-            pass  # nobody is reading and the buffer is full — drop, like a real UART would
+        # The pty buffer is small (~1 KB). When the reader is slow or absent,
+        # queue whole lines and drop new ones past a limit — never half a line.
+        if len(self.pending) + len(data) <= 8192:
+            self.pending += data
+        self.flush()
+
+    def flush(self):
+        while self.pending:
+            try:
+                sent = os.write(self.master, self.pending)
+            except BlockingIOError:
+                return
+            self.pending = self.pending[sent:]
 
     def read(self) -> bytes:
+        self.flush()
         if select.select([self.master], [], [], 0)[0]:
             try:
                 return os.read(self.master, 1024)
