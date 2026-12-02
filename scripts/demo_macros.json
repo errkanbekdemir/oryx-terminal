@@ -1,0 +1,10 @@
+[
+  { "id": "demo-start", "name": "Start", "command": "start", "color": "green", "hotkey": 1, "lineEnding": "CRLF" },
+  { "id": "demo-status", "name": "Status", "command": "status", "color": "blue", "hotkey": 2, "lineEnding": "CRLF" },
+  { "id": "demo-temp", "name": "Read Temp", "command": "temp", "color": "blue", "hotkey": 3, "lineEnding": "CRLF" },
+  { "id": "demo-led-on", "name": "LED On", "command": "led on", "color": "orange", "hotkey": 4, "lineEnding": "CRLF" },
+  { "id": "demo-led-off", "name": "LED Off", "command": "led off", "color": "gray", "hotkey": 5, "lineEnding": "CRLF" },
+  { "id": "demo-stream-on", "name": "Stream On", "command": "stream on", "color": "green", "lineEnding": "CRLF" },
+  { "id": "demo-stream-off", "name": "Stream Off", "command": "stream off", "color": "purple", "lineEnding": "CRLF" },
+  { "id": "demo-reboot", "name": "Reboot", "command": "reboot", "color": "red", "hotkey": 9, "lineEnding": "CRLF" }
+]
