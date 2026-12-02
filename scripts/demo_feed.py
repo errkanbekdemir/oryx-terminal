@@ -193,16 +193,18 @@ class Device:
             self.temp += random.uniform(-0.15, 0.17)
             self.hum += random.uniform(-0.4, 0.4)
             self.vbat = max(3.3, self.vbat - 0.0005)
-            roll = random.random()
-            if tick % 9 == 0:
-                self.packets += 1
-                self.log("RADIO", BLUE, f"uplink #{self.packets} sent, rssi={random.randint(-92, -61)} dBm snr={random.uniform(5, 11):.1f}")
-            elif roll < 0.05:
+            # A fixed pattern, so every 20 lines show a warning, an error and
+            # radio traffic — a short demo take always has all the colours.
+            step = tick % 20
+            if step == 6:
                 self.log("WARN", YELLOW, f"sensor read slow ({random.randint(55, 140)} ms)")
-            elif roll < 0.075:
+            elif step == 13:
                 self.log("ERROR", RED + BOLD, "i2c timeout on 0x44, retrying")
                 self.sleep(0.2)
                 self.log("INFO", GREEN, "i2c recovered")
+            elif step in (4, 10, 17):
+                self.packets += 1
+                self.log("RADIO", BLUE, f"uplink #{self.packets} sent, rssi={random.randint(-92, -61)} dBm snr={random.uniform(5, 11):.1f}")
             else:
                 self.log("DATA", GREEN, f"temp={self.temp:5.1f} C  hum={self.hum:4.0f} %  vbat={self.vbat:.2f} V")
 
