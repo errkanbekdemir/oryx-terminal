@@ -4,7 +4,7 @@ Feeds ORYX a realistic-looking device stream for screenshots and demo videos.
 
 It plays a small "sensor node": a boot banner, periodic coloured log lines,
 an occasional warning/error, and answers to commands typed in ORYX
-(help, status, temp, led on, led off, reboot).
+(help, status, temp, led on, led off, stream on, stream off, reboot).
 
 Without hardware (macOS / Linux) — the script opens a virtual port:
 
@@ -17,8 +17,8 @@ With hardware — two adapters wired TX<->RX, or any port ORYX can listen to:
     python3 scripts/demo_feed.py --port /dev/tty.usbserial-XXXX     (macOS/Linux)
     python3 scripts/demo_feed.py --port COM7                        (Windows)
 
-Options: --baud 115200, --speed 2 (twice as fast), --hex (binary frames for
-the Hex view), --no-color.
+Options: --baud 115200, --speed 0.5 (half speed), --lines 20 (pause after 20
+lines), --hex (binary frames for the Hex view), --no-color.
 """
 import argparse
 import os
@@ -82,8 +82,10 @@ class SerialLink:
 
 
 class Device:
-    def __init__(self, link, color: bool, speed: float):
+    def __init__(self, link, color: bool, speed: float, lines: int = 0):
         self.link, self.color, self.speed = link, color, speed
+        self.streaming = True
+        self.auto_stop = lines  # stop the stream by itself after this many lines (0 = never)
         self.start = time.monotonic()
         self.led = False
         self.temp, self.hum, self.vbat = 24.6, 41.0, 3.92
@@ -118,7 +120,7 @@ class Device:
     def command(self, cmd: str):
         ok = self.paint(GREEN + BOLD, "OK")
         if cmd == "help":
-            self.line(self.paint(CYAN, "Commands: help, status, temp, led on, led off, reboot"))
+            self.line(self.paint(CYAN, "Commands: help, status, temp, led on, led off, stream on, stream off, reboot"))
         elif cmd == "status":
             self.line(f"{ok} uptime={time.monotonic() - self.start:.0f}s led={'on' if self.led else 'off'} "
                       f"packets={self.packets} vbat={self.vbat:.2f}V")
@@ -127,6 +129,10 @@ class Device:
         elif cmd in ("led on", "led off"):
             self.led = cmd.endswith("on")
             self.line(f"{ok} led {'on' if self.led else 'off'}")
+        elif cmd in ("stream on", "stream off"):
+            self.streaming = cmd.endswith("on")
+            self.auto_stop = 0
+            self.line(f"{ok} stream {'on' if self.streaming else 'off'}")
         elif cmd == "reboot":
             self.line(f"{ok} rebooting...")
             self.sleep(0.6)
@@ -157,6 +163,12 @@ class Device:
         tick = 0
         while True:
             self.sleep(random.uniform(0.25, 0.6))
+            if not self.streaming:
+                continue  # quiet, but still answering commands
+            if self.auto_stop and tick >= self.auto_stop:
+                self.streaming = False
+                self.log("INFO", GREEN, "stream paused — send 'stream on' to resume")
+                continue
             tick += 1
             self.temp += random.uniform(-0.15, 0.17)
             self.hum += random.uniform(-0.4, 0.4)
@@ -197,6 +209,8 @@ def main():
                    help="name for the virtual port (default /tmp/oryx-demo); any path you can write to, e.g.\n"
                         "/tmp/tty.usbserial-A50285BI. Pass \"\" to use the real device name (/dev/ttysNNN)")
     p.add_argument("--speed", type=float, default=1.0, help="speed multiplier, e.g. 2 for twice as fast")
+    p.add_argument("--lines", type=int, default=0,
+                   help="pause the stream by itself after this many log lines (resume with 'stream on')")
     p.add_argument("--hex", action="store_true", help="send binary frames instead of text (for the Hex view)")
     p.add_argument("--no-color", action="store_true", help="plain text, no ANSI colours")
     args = p.parse_args()
@@ -211,7 +225,7 @@ def main():
         print(f"Virtual port ready:  {link.name}\nIn ORYX, type that path into the port box and Connect (any baud rate).")
     print("Ctrl+C to stop.")
 
-    device = Device(link, not args.no_color, args.speed)
+    device = Device(link, not args.no_color, args.speed, args.lines)
     try:
         device.run_hex() if args.hex else device.run_text()
     except KeyboardInterrupt:
