@@ -39,13 +39,14 @@ class PtyLink:
         self.master, self.slave = os.openpty()  # slave stays open so a disconnect isn't an error for us
         tty.setraw(self.slave)
         path = os.ttyname(self.slave)
-        try:
-            if os.path.islink(link):
-                os.unlink(link)
-            os.symlink(path, link)
-            path = link
-        except OSError:
-            pass
+        if link:
+            try:
+                if os.path.islink(link):
+                    os.unlink(link)
+                os.symlink(path, link)
+                path = link
+            except OSError as e:
+                print(f"(could not create {link}: {e.strerror} — using the device name instead)")
         os.set_blocking(self.master, False)
         self.name = path
 
@@ -192,7 +193,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--port", help="serial port to write to (needs pyserial); omit for a virtual port")
     p.add_argument("--baud", type=int, default=115200)
-    p.add_argument("--link", default="/tmp/oryx-demo", help="name for the virtual port (default /tmp/oryx-demo)")
+    p.add_argument("--link", default="/tmp/oryx-demo",
+                   help="name for the virtual port (default /tmp/oryx-demo); any path you can write to, e.g.\n"
+                        "/tmp/tty.usbserial-A50285BI. Pass \"\" to use the real device name (/dev/ttysNNN)")
     p.add_argument("--speed", type=float, default=1.0, help="speed multiplier, e.g. 2 for twice as fast")
     p.add_argument("--hex", action="store_true", help="send binary frames instead of text (for the Hex view)")
     p.add_argument("--no-color", action="store_true", help="plain text, no ANSI colours")
