@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getVersion } from '@tauri-apps/api/app';
-import { RefreshCw, Play, Square, Settings as SettingsIcon, ChevronDown, Radar, Eye, EyeOff } from 'lucide-react';
+import { RefreshCw, Play, Square, Settings as SettingsIcon, ChevronDown, Radar, Eye, EyeOff, Braces } from 'lucide-react';
 import { useSettings } from '../contexts/SettingsContext';
 
 interface SerialPortInfo {
@@ -36,10 +36,14 @@ interface ConnectionPanelProps {
     onCancelConnect: () => void;
     onDisconnect: () => void;
     onOpenSettings: () => void;
+    onOpenParser: () => void;
+    /** Shows a marker on the PARSER button when the parser will run on connect */
+    parserEnabled: boolean;
 }
 
 export function ConnectionPanel({
     isConnected, isReconnecting, onConnect, onConnectRemote, onCancelConnect, onDisconnect, onOpenSettings,
+    onOpenParser, parserEnabled,
 }: ConnectionPanelProps) {
     const [mode, setMode] = useState<ConnMode>(() => readLocal('oryx_connMode', 'serial'));
     const [remoteAddress, setRemoteAddress] = useState<string>(() => readLocal('oryx_remoteAddress', ''));
@@ -49,6 +53,7 @@ export function ConnectionPanel({
     const [isShareListOpen, setIsShareListOpen] = useState(false);
     // Remote handshake can take several seconds (unreachable host → timeout)
     const [connecting, setConnecting] = useState(false);
+    const parserLocked = isConnected || isReconnecting || connecting;
     const [showToken, setShowToken] = useState(false);
     // Re-hide once connected so the token isn't left on screen (screen sharing etc.)
     useEffect(() => {
@@ -430,6 +435,20 @@ export function ConnectionPanel({
                     <SettingsIcon size={20} className="transition-transform group-hover:rotate-45" />
                     <span className="text-[9px] uppercase font-bold tracking-tighter">Settings</span>
                 </button>
+
+                {/* Editable only while disconnected. The wrapper carries the
+                    tooltip: a disabled button gets no mouse events. */}
+                <span title={parserLocked ? 'Disconnect to edit the parser' : parserEnabled ? 'Live JavaScript parser (enabled)' : 'Live JavaScript parser'}>
+                    <button
+                        onClick={onOpenParser}
+                        disabled={parserLocked}
+                        className="group relative flex flex-col items-center gap-1 p-2 text-gray-400 hover:text-blue-500 dark:hover:text-blue-400 transition-all rounded-xl hover:bg-blue-500/10 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent disabled:hover:text-gray-400"
+                    >
+                        <Braces size={20} className={parserEnabled ? 'text-cyan-500 dark:text-cyan-400' : undefined} />
+                        <span className="text-[9px] uppercase font-bold tracking-tighter">Parser</span>
+                        {parserEnabled && <span className="absolute top-1.5 right-2 w-1.5 h-1.5 rounded-full bg-cyan-500" />}
+                    </button>
+                </span>
 
                 <button
                     onClick={() => connecting

@@ -5,7 +5,8 @@ import { Search, CaseSensitive, ListFilter, ChevronUp, ChevronDown, X, Regex, Pa
 
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-export type SearchDirection = 'all' | 'rx' | 'tx';
+/** 'parsed' = output of the live JavaScript parser */
+export type SearchDirection = 'all' | 'rx' | 'tx' | 'parsed';
 
 /** Literal search by default, the user's own pattern with `regex`. The `i`
  *  flag keeps match offsets aligned with the original text, unlike
@@ -152,7 +153,7 @@ export function TerminalSearchBar({
 
 // ─── Results panel ───────────────────────────────────────────────────────────
 
-interface ResultLine { id: string; timestamp: string; type: 'rx' | 'tx' | 'system' | 'error' }
+interface ResultLine { id: string; timestamp: string; type: 'rx' | 'tx' | 'system' | 'error' | 'parsed' | 'parser-error' | 'warning' }
 
 interface SearchResultsPanelProps<T extends ResultLine> {
     lines: T[];
@@ -193,14 +194,16 @@ function ResultRow<T extends ResultLine>({ line, re, text, active, onJump }: { l
             )}
         >
             <span className="text-gray-500 dark:text-gray-400 flex-shrink-0 tabular-nums">{line.timestamp}</span>
-            <span className={clsx('flex-shrink-0 w-3 font-bold', line.type === 'tx' ? 'text-blue-500' : line.type === 'rx' ? 'text-green-500' : 'text-gray-400')}>
-                {line.type === 'tx' ? '→' : line.type === 'rx' ? '←' : '·'}
+            <span className={clsx('flex-shrink-0 w-3 font-bold', line.type === 'tx' ? 'text-blue-500' : line.type === 'rx' ? 'text-green-500' : line.type === 'parsed' ? 'text-cyan-500' : 'text-gray-400')}>
+                {line.type === 'tx' ? '→' : line.type === 'rx' ? '←' : line.type === 'parsed' ? '»' : '·'}
             </span>
             <span className={clsx('truncate whitespace-pre', {
                 'text-green-700 dark:text-green-400': line.type === 'rx',
                 'text-blue-700 dark:text-blue-400': line.type === 'tx',
+                'text-cyan-700 dark:text-cyan-300': line.type === 'parsed',
+                'text-amber-700 dark:text-amber-400': line.type === 'warning',
                 'text-gray-600 dark:text-gray-400': line.type === 'system',
-                'text-red-600 dark:text-red-400': line.type === 'error',
+                'text-red-600 dark:text-red-400': line.type === 'error' || line.type === 'parser-error',
             })}>
                 {highlightText(shown, ranges.map(([s, e]): StyledRange => [s, e, MATCH_CLASS]), 0)}
             </span>
@@ -221,7 +224,7 @@ export function SearchResultsPanel<T extends ResultLine>({
                         : 'Type in the search box to list results'}
                 </span>
                 <div className="flex items-center rounded-md bg-gray-200/70 dark:bg-white/5 p-0.5 ml-2">
-                    {(['all', 'rx', 'tx'] as const).map(d => (
+                    {(['all', 'rx', 'tx', 'parsed'] as const).map(d => (
                         <button
                             key={d}
                             onClick={() => onDirectionChange(d)}

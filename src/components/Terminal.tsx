@@ -13,8 +13,14 @@ import { useTauriEvent } from '../hooks/useTauriEvent';
 export interface LogEntry {
     id: string;
     timestamp: string;
-    type: 'rx' | 'tx' | 'system' | 'error';
+    /** 'parsed' / 'parser-error': output of the live JavaScript parser.
+     *  'warning': parser messages (the script's print output, slowdowns). */
+    type: 'rx' | 'tx' | 'system' | 'error' | 'parsed' | 'parser-error' | 'warning';
     text: string;
+    /** Full traceback of a parser error, shown when the line is expanded */
+    detail?: string;
+    /** Parser output: id of the RX line it was parsed from (shown right under it) */
+    source?: string;
     originalData?: number[];
     /** SGR state carried over from the previous line, so a color set once
      *  and never reset keeps applying to later plain lines instead of
@@ -50,6 +56,17 @@ function formatByte(b: number, mode: string): string {
 
 const formatData = (data: number[], mode: string): string =>
     data.map(b => formatByte(b, mode)).join(' ');
+
+/** Marker that keeps parser lines distinguishable from raw lines when copied */
+export function copyPrefix(line: LogEntry): string {
+    return line.type === 'parsed' ? '[PARSED] ' : line.type === 'parser-error' ? '[PARSER ERROR] ' : '';
+}
+
+/** A line as copied: marker, text, and a parser error's traceback */
+function copyBody(line: LogEntry, text: string): string {
+    const body = copyPrefix(line) + text.replace(/[\r\n]+$/, '');
+    return line.detail ? `${body}\n${line.detail.replace(/\n+$/, '')}` : body;
+}
 
 /** A position in a row's displayed text (see displayText) */
 interface TextPoint { id: string; offset: number }
@@ -298,6 +315,8 @@ const TerminalRow = memo(function TerminalRow({
     // Snapshot of the confirmed selection at the moment of right-click
     const [nativeSelection, setNativeSelection] = useState('');
     const [nativeSelectionTs, setNativeSelectionTs] = useState('');
+    // A parser error's traceback, shown under the line
+    const [expanded, setExpanded] = useState(false);
 
     const isNonTextMode = viewMode !== 'text' && !!line.originalData && line.originalData.length > 0;
     const isByteMode = inspectorEnabled && isNonTextMode; // interactive per-byte spans
@@ -320,6 +339,8 @@ const TerminalRow = memo(function TerminalRow({
     const usesAnsiStyling = !isNonTextMode && (lineHasAnsi || !isDefaultAnsiState(ansiStart));
     const isRx = line.type === 'rx';
     const isTx = line.type === 'tx';
+    const isParsed = line.type === 'parsed';
+    const isParserError = line.type === 'parser-error';
 
     // Search highlighting runs on exactly what this row renders, so the
     // marked ranges line up whatever the view mode or ANSI styling.
@@ -358,7 +379,7 @@ const TerminalRow = memo(function TerminalRow({
     };
 
     const copyLineWithTimestamp = () => {
-        navigator.clipboard.writeText(`${line.timestamp} ${line.text}`);
+        navigator.clipboard.writeText(`${line.timestamp} ${copyBody(line, line.text)}`);
     };
 
     const copyLineAsHex = () => {
@@ -380,7 +401,10 @@ const TerminalRow = memo(function TerminalRow({
             "text-purple-700 dark:text-purple-300": isTx && usesAnsiStyling,
             // System/Error always distinct
             "text-gray-600 dark:text-gray-400": line.type === 'system',
-            "text-red-600 dark:text-red-400": line.type === 'error',
+            "text-red-600 dark:text-red-400": line.type === 'error' || isParserError,
+            // Live parser output
+            "text-cyan-700 dark:text-cyan-300": isParsed && !usesAnsiStyling,
+            "text-amber-700 dark:text-amber-400": line.type === 'warning',
             // Line selection highlight
             "bg-blue-500/10 dark:bg-blue-500/15": isSelected,
         })}>
@@ -391,9 +415,11 @@ const TerminalRow = memo(function TerminalRow({
                 title="Click to select · Shift+Click range · Ctrl+Click toggle"
                 className={clsx(
                     "flex items-center gap-2 px-2 bg-gray-50/5 dark:bg-white/[0.01] border-r select-none flex-shrink-0 cursor-pointer",
-                    isSelected
-                        ? "border-l-2 border-l-blue-500 border-r-gray-100 dark:border-r-white/5"
-                        : "border-l-2 border-l-transparent border-r-gray-100 dark:border-r-white/5"
+                    "border-l-2 border-r-gray-100 dark:border-r-white/5",
+                    isSelected ? "border-l-blue-500"
+                        : isParsed ? "border-l-cyan-500"
+                        : isParserError ? "border-l-red-500"
+                        : "border-l-transparent"
                 )}
             >
                 {showTimestamp && (
@@ -405,9 +431,12 @@ const TerminalRow = memo(function TerminalRow({
                 <span className={clsx("w-4 flex-shrink-0 font-bold text-center text-xs", {
                     "text-blue-500": line.type === 'tx',
                     "text-green-500": line.type === 'rx',
+                    "text-cyan-500": isParsed,
+                    "text-red-500": isParserError,
+                    "text-amber-500": line.type === 'warning',
                     "opacity-0": line.type === 'system' || line.type === 'error'
                 })}>
-                    {line.type === 'tx' ? '→' : line.type === 'rx' ? '←' : ''}
+                    {line.type === 'tx' ? '→' : line.type === 'rx' ? '←' : isParsed ? '»' : isParserError || line.type === 'warning' ? '!' : ''}
                 </span>
             </div>
 
@@ -475,6 +504,21 @@ const TerminalRow = memo(function TerminalRow({
                 )}
             </span>
 
+            {isParsed && (
+                <span className="flex-shrink-0 self-center ml-1 px-1.5 rounded text-[9px] font-bold tracking-wider text-cyan-700 dark:text-cyan-300 bg-cyan-500/10 border border-cyan-500/30 select-none" title="Output of the live JavaScript parser">
+                    PARSED
+                </span>
+            )}
+            {isParserError && (
+                <button
+                    onClick={(e) => { e.stopPropagation(); if (line.detail) setExpanded(x => !x); }}
+                    className={clsx("flex-shrink-0 self-center ml-1 px-1.5 rounded text-[9px] font-bold tracking-wider text-red-600 dark:text-red-300 bg-red-500/10 border border-red-500/30 select-none", line.detail ? "cursor-pointer hover:bg-red-500/20" : "cursor-default")}
+                    title={line.detail ? `${line.detail}\n\nClick to ${expanded ? 'hide' : 'show'} the traceback` : 'Parser error'}
+                >
+                    {line.detail ? (expanded ? 'ERROR ▴' : 'ERROR ▾') : 'ERROR'}
+                </button>
+            )}
+
             {/* Copy button - visible on hover */}
             <div className="flex-shrink-0 px-2 opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-1">
                 <button
@@ -497,6 +541,11 @@ const TerminalRow = memo(function TerminalRow({
                 <ByteTooltip data={line.originalData} idx={selectedByteIdx} x={tooltipPos.x} y={tooltipPos.y} onClose={() => setSelectedByteIdx(null)} />
             )}
         </div>
+        {expanded && line.detail && (
+            <pre className="ml-6 mr-2 my-1 px-3 py-2 text-[11px] leading-snug font-mono whitespace-pre-wrap break-all rounded-md border border-red-500/20 bg-red-500/5 text-red-700 dark:text-red-300 select-text">
+                {line.detail.replace(/\n+$/, '')}
+            </pre>
+        )}
 
         {contextMenu && (
             <ContextMenu
@@ -685,7 +734,7 @@ export function Terminal({
     }, []);
 
     const resultsText = useCallback(() => matchedLinesRef.current
-        .map(l => `${l.timestamp} ${l.type === 'tx' ? 'TX' : l.type === 'rx' ? 'RX' : '--'}  ${displayText(l, viewModeRef.current).replace(/[\r\n]+$/, '')}`)
+        .map(l => `${l.timestamp} ${l.type === 'tx' ? 'TX' : l.type === 'rx' ? 'RX' : '--'}  ${copyBody(l, displayText(l, viewModeRef.current))}`)
         .join('\n'), []);
 
     const saveResults = async () => {
@@ -785,9 +834,9 @@ export function Terminal({
         return linesRef.current
             .filter(l => ids.has(l.id))
             .map(l => {
-                const body = mode !== 'text' && l.originalData && l.originalData.length > 0
+                const body = copyBody(l, mode !== 'text' && l.originalData && l.originalData.length > 0
                     ? formatData(l.originalData, mode)
-                    : l.text;
+                    : l.text);
                 return withTimestamps ? `${l.timestamp} ${body}` : body;
             })
             .join('\n');
@@ -832,7 +881,9 @@ export function Terminal({
         for (let i = b.startIdx; i <= b.endIdx && i < cur.length; i++) {
             const t = displayText(cur[i], viewModeRef.current);
             const slice = t.slice(i === b.startIdx ? b.startOff : 0, i === b.endIdx ? b.endOff : t.length);
-            out.push((withTimestamps ? `${cur[i].timestamp} ` : '') + slice.replace(/[\r\n]+$/, ''));
+            // Across rows, mark parser lines so they stay distinguishable from raw ones
+            const marker = b.startIdx !== b.endIdx ? copyPrefix(cur[i]) : '';
+            out.push((withTimestamps ? `${cur[i].timestamp} ` : '') + marker + slice.replace(/[\r\n]+$/, ''));
         }
         return out.join('\n');
     }, []);
