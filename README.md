@@ -4,11 +4,15 @@
 [![React](https://img.shields.io/badge/React-v19-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![Rust](https://img.shields.io/badge/Rust-v1.75+-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-1.10.1-blue.svg)]()
+[![Version](https://img.shields.io/badge/version-1.11.0-blue.svg)]()
 
 **ORYX** is a premium, high-performance serial terminal designed for modern developers and engineers. Built with the speed of **Rust** and the flexibility of **React**, it offers a rock-solid cross-platform experience for all your serial communication needs.
 
 <img src="app_preview.png" alt="ORYX Preview" width="800"/>
+
+### 🎬 See it in action
+
+<img src="app_demo.gif" alt="ORYX demo: connect, live colour-coded data, macros, search, JavaScript parser" width="800"/>
 
 ---
 

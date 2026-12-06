@@ -205,7 +205,7 @@ export function StatusBar({
     const parserGroup = parserStatus.state === 'off' ? null : (
         <button
             onClick={() => setParserInfoOpen(o => !o)}
-            className={`flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold leading-none border transition-colors ${parserFailed
+            className={`flex items-center shrink-0 whitespace-nowrap gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold leading-none border transition-colors ${parserFailed
                 ? 'text-red-600 dark:text-red-400 bg-red-500/10 border-red-300/60 dark:border-red-900/40 hover:bg-red-500/20'
                 : 'text-cyan-700 dark:text-cyan-400 bg-cyan-500/5 dark:bg-cyan-500/10 border-cyan-200/60 dark:border-cyan-900/30 hover:bg-cyan-500/15'
                 }`}
