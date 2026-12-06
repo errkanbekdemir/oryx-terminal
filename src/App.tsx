@@ -20,6 +20,9 @@ import { ParserSession } from './utils/parserRuntime';
 // is written to the log file anyway (so a slow or stopped parser can't hold
 // the file back)
 const PARSE_WAIT_MS = 2000;
+// parseBytes(): an answer for bytes of a line that hasn't ended yet waits this
+// long for the line, then is shown anyway (a protocol without line ends)
+const BYTES_HOLD_MS = 100;
 import './App.css';
 
 interface SerialPayload {
@@ -43,6 +46,12 @@ const generateId = () =>
 const getTimestamp = (at?: number) => {
   const now = at === undefined ? new Date() : new Date(at);
   return `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}:${now.getSeconds().toString().padStart(2, '0')}.${now.getMilliseconds().toString().padStart(3, '0')}`;
+};
+
+/** The earlier of two getTimestamp() values (one may be just past midnight) */
+const earlierTimestamp = (a: string, b: string) => {
+  const wrapped = (a.startsWith('23') && b.startsWith('00')) || (a.startsWith('00') && b.startsWith('23'));
+  return (a <= b) !== wrapped ? a : b;
 };
 
 function formatLogLine(type: 'rx' | 'tx', bytes: number[], viewMode: string, timestamp: string = getTimestamp()): string {
@@ -342,7 +351,14 @@ function App() {
   const parserSeqRef = useRef(0);
   // Lines handed to the parser and not answered yet: where their output goes
   // on screen (the RX entry, null if raw lines are hidden) and in the file
-  const parserPendingRef = useRef(new Map<string, { entryId: string | null; slot?: LogSlot }>());
+  // `tsCap`: parseBytes output is dated no later than the line written after it
+  const parserPendingRef = useRef(new Map<string, { entryId: string | null; slot?: LogSlot; tsCap?: string }>());
+  // parseBytes: chunks handed over whose output has no place yet, in stream
+  // order. `end`: stream offset after the chunk. `held`: its answer, waiting
+  // for the line holding the chunk's last bytes to be complete.
+  const bytesChunksRef = useRef<{ id: string; end: number; held?: ParserOutputItem; heldAt?: number }[]>([]);
+  // The last RX line handed to the log file: where it ends in the stream, its row on screen
+  const loggedRxRef = useRef<{ end: number; entryId: string | null }>({ end: 0, entryId: null });
 
   // ─── Ordered log file ─────────────────────────────────────────────────────
   // Every log-file line goes through this queue, in order. An RX line that
@@ -428,6 +444,42 @@ function App() {
       return pushLines(lines ? { lines, trimmed: prev.trimmed } : prev, tail, maxLinesRef.current);
     });
   }, [queueEntry]);
+
+  // parseBytes: output of the chunks that ended before the RX line ending at
+  // `end` goes right above that line (under the lines complete by then), on
+  // screen and in the log file — also when several chunks were read in one go
+  const placeChunksBefore = useCallback((end: number, lineTs: string) => {
+    const q = bytesChunksRef.current;
+    let n = 0;
+    while (n < q.length && q[n].end < end) n++;
+    if (n === 0) return;
+    const pending = parserPendingRef.current;
+    const anchor = loggedRxRef.current.entryId;
+    for (const c of q.splice(0, n)) {
+      if (c.held) {
+        pending.set(c.id, { entryId: anchor, tsCap: lineTs });
+        parserOutputRef.current([c.held]);
+      } else {
+        // Not answered yet: a place in the log file that waits for it
+        pending.set(c.id, { entryId: anchor, slot: pushLog('', true), tsCap: lineTs });
+      }
+    }
+  }, [pushLog]);
+
+  // parseBytes answers held longer than `cutoff` (or all): shown now, under
+  // the unfinished line their bytes are in
+  const releaseHeldChunks = useCallback((cutoff = Infinity) => {
+    const q = bytesChunksRef.current;
+    const open = openRxRef.current;
+    for (;;) {
+      const i = q.findIndex(c => c.held);
+      if (i === -1 || q[i].heldAt! > cutoff) break;
+      // Answers come in order: unanswered chunks ahead of it were skipped
+      const c = q.splice(0, i + 1)[i];
+      parserPendingRef.current.set(c.id, { entryId: open && !open.hidden ? open.id : null, tsCap: open?.timestamp });
+      parserOutputRef.current([c.held!]);
+    }
+  }, []);
 
   // The RX line currently on screen without its EOL. Its bytes stay at the
   // head of bufferRef until the line completes, so break detection always
@@ -561,8 +613,10 @@ function App() {
 
       // A finished line: to the parser (if running) and the log file, where
       // it waits for the parser's answer. `entryId`: its row on screen.
-      const finishRx = (timestamp: string, bytes: number[], text: string, entryId: string | null) => {
-        const feeding = parserFeedingRef.current;
+      const finishRx = (timestamp: string, bytes: number[], text: string, entryId: string | null, end: number) => {
+        if (parserFeedingRef.current && parserRef.current?.mode === 'bytes') placeChunksBefore(end, timestamp);
+        loggedRxRef.current = { end, entryId };
+        const feeding = parserFeedingRef.current && parserRef.current?.mode === 'lines';
         const slot = pushLog(formatLogLine('rx', bytes, currentViewMode, timestamp), feeding);
         if (!feeding) return;
         const id = String(++parserSeqRef.current);
@@ -588,7 +642,7 @@ function App() {
             return;
           }
           openRxRef.current = null;
-          finishRx(timestamp, bytes, text, null);
+          finishRx(timestamp, bytes, text, null, base + start + bytes.length);
           return;
         }
         // Raw lines were turned back on (parser stopped) mid-line: show it as a new line
@@ -610,13 +664,13 @@ function App() {
             return pushLines(prev, [updated], maxLinesRef.current); // cleared/trimmed meanwhile
           });
           openRxRef.current = keepOpen ? { ...open, shown: bytes.length } : null;
-          if (!keepOpen) finishRx(open.timestamp, bytes, text, open.id);
+          if (!keepOpen) finishRx(open.timestamp, bytes, text, open.id, base + start + bytes.length);
         } else {
           const entry = addLog(text, 'rx', bytes, arrivalOf(start));
           if (keepOpen) {
             openRxRef.current = { id: entry.id, ansiStart: entry.ansiStart ?? DEFAULT_ANSI_STATE, timestamp: entry.timestamp, shown: bytes.length };
           } else {
-            finishRx(entry.timestamp, bytes, text, entry.id);
+            finishRx(entry.timestamp, bytes, text, entry.id, base + start + bytes.length);
           }
         }
       };
@@ -658,7 +712,7 @@ function App() {
     } finally {
       flushInProgressRef.current = false;
     }
-  }, [addLog, pushLog, writeLog]);
+  }, [addLog, pushLog, writeLog, placeChunksBefore]);
 
   // ─── Welcome message + connection status sync (run once on mount) ─────────
   const hasLoggedWelcome = useRef(false);
@@ -696,6 +750,17 @@ function App() {
       rxConsumedRef.current += dropped;
     }
     lastReceiveTime.current = Date.now();
+    // parseBytes: the chunk as read, before line splitting (a frame with
+    // 0D 0A in its payload, or without any EOL, reaches the script intact)
+    const parser = parserRef.current;
+    if (parserFeedingRef.current && parser?.mode === 'bytes' && data.length > 0) {
+      const time = payload.ts ?? Date.now();
+      const id = String(++parserSeqRef.current);
+      const chunks = bytesChunksRef.current;
+      chunks.push({ id, end: rxTotalRef.current });
+      if (chunks.length > 20000) chunks.shift(); // answers that never come (skipped when the parser fell behind)
+      parser.feed([{ id, ts: getTimestamp(time), text: '', data, time, byteMs: payload.byte_ms ?? 0 }]);
+    }
   });
 
   // TX made on the other end of a network share (the sharer's own sends, or
@@ -707,6 +772,29 @@ function App() {
   });
 
   // ─── Live parser: start / stop / output ───────────────────────────────────
+  // parseBytes answers: the ones whose chunk is already covered by logged
+  // lines go out now, under the last of them; the ones whose bytes are in a
+  // line still incomplete wait for it (placeChunksBefore / releaseHeldChunks)
+  const placeBytesOutput = (items: ParserOutputItem[]) => {
+    const q = bytesChunksRef.current;
+    const pending = parserPendingRef.current;
+    const now = Date.now();
+    return items.filter(item => {
+      if (pending.has(item.id)) return true; // its place in the log is waiting
+      const i = q.findIndex(c => c.id === item.id);
+      if (i === -1) return true;
+      const c = q[i];
+      if (loggedRxRef.current.end >= c.end) {
+        q.splice(i, 1);
+        pending.set(item.id, { entryId: loggedRxRef.current.entryId });
+        return true;
+      }
+      c.held = item;
+      c.heldAt = now;
+      return false;
+    });
+  };
+
   // Started before the port opens. A parser that can't start is reported
   // but never blocks the connection.
   const startParser = async () => {
@@ -715,6 +803,7 @@ function App() {
     parserRef.current = null;
     for (const p of parserPendingRef.current.values()) if (p.slot) p.slot.ready = true;
     parserPendingRef.current.clear();
+    bytesChunksRef.current = [];
     parserShowRawRef.current = true;
     parserFeedRef.current = [];
     if (!parserEnabled) {
@@ -727,14 +816,25 @@ function App() {
     addLog('[PARSER] Starting JavaScript parser…', 'system');
     try {
       parserRef.current = await ParserSession.start(parserScript, {
-        onOutput: (items) => { if (current()) parserOutputRef.current(items); },
+        onOutput: (items) => {
+          if (!current()) return;
+          if (parserRef.current?.mode === 'bytes') {
+            // The answer can come back before the 16 ms flush has split the
+            // same bytes into lines: split them first
+            flushBuffer('wait');
+            items = placeBytesOutput(items);
+            if (items.length === 0) return;
+          }
+          parserOutputRef.current(items);
+        },
         onLog: (text) => { if (current()) addParserLine('warning', `[PARSER] ${text}`); },
         onExit: (error) => { if (current() && parserFeedingRef.current) parserFailedRef.current(error); },
       });
       parserFeedingRef.current = true;
       parserShowRawRef.current = parserShowRaw;
       setParserStatus({ state: 'running' });
-      addLog(`[PARSER] Running${parserShowRaw ? '' : ' — showing parsed output only'}.`, 'system');
+      const how = parserRef.current.mode === 'bytes' ? ' parseBytes() on raw chunks' : '';
+      addLog(`[PARSER] Running${how}${parserShowRaw ? '' : ' — showing parsed output only'}.`, 'system');
     } catch (e) {
       const err = toParserError(e);
       setParserStatus({ state: 'failed', error: err });
@@ -749,6 +849,7 @@ function App() {
     parserShowRawRef.current = true;
     parserFeedRef.current = [];
     setParserStatus({ state: 'off' });
+    releaseHeldChunks();
     // Lines already handed over are still parsed for a moment
     const dropped = parserRef.current?.stop() ?? 0;
     parserRef.current = null;
@@ -762,6 +863,8 @@ function App() {
   const parserFailed = (message: string, detail?: string) => {
     parserFeedingRef.current = false;
     parserRef.current = null;
+    releaseHeldChunks();
+    bytesChunksRef.current = [];
     for (const p of parserPendingRef.current.values()) if (p.slot) p.slot.ready = true;
     parserPendingRef.current.clear();
     parserShowRawRef.current = true;
@@ -781,15 +884,16 @@ function App() {
       const pending = parserPendingRef.current.get(item.id);
       parserPendingRef.current.delete(item.id);
       const anchor = pending?.entryId ?? null;
+      const ts = pending?.tsCap ? earlierTimestamp(item.ts, pending.tsCap) : item.ts;
       const entries: LogEntry[] = [];
       let logText = '';
       const add = (type: 'parsed' | 'parser-error', text: string, detail?: string) => {
-        entries.push({ id: generateId(), timestamp: item.ts, type, text, detail, source: anchor ?? undefined, ansiStart: DEFAULT_ANSI_STATE });
-        logText += parserLogText(type, text, item.ts, detail);
+        entries.push({ id: generateId(), timestamp: ts, type, text, detail, source: anchor ?? undefined, ansiStart: DEFAULT_ANSI_STATE });
+        logText += parserLogText(type, text, ts, detail);
       };
       if (item.error) {
         add('parser-error', item.error, item.traceback || undefined);
-        lastError = { message: `${item.ts}  ${item.error}`, traceback: item.traceback ?? '' };
+        lastError = { message: `${ts}  ${item.error}`, traceback: item.traceback ?? '' };
       }
       for (const line of item.out) add('parsed', line);
       if (entries.length > 0) groups.push({ anchor, entries });
@@ -882,6 +986,8 @@ function App() {
     const interval = setInterval(() => {
       const now = Date.now();
 
+      // parseBytes output for a line that isn't ending: shown without it
+      if (bytesChunksRef.current.length > 0) releaseHeldChunks(now - BYTES_HOLD_MS);
       // Log lines whose parser answer arrived (or waited long enough)
       writeLog();
 
@@ -905,7 +1011,7 @@ function App() {
       }
     }, 16);
     return () => clearInterval(interval);
-  }, [flushBuffer, writeLog]);
+  }, [flushBuffer, writeLog, releaseHeldChunks]);
 
   // ─── Global keyboard shortcuts ────────────────────────────────────────────
   const handleClear = useCallback(() => {

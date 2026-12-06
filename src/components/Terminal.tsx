@@ -14,7 +14,7 @@ export interface LogEntry {
     id: string;
     timestamp: string;
     /** 'parsed' / 'parser-error': output of the live JavaScript parser.
-     *  'warning': parser messages (the script's print output, slowdowns). */
+     *  'warning': parser messages (the script's console.log output, slowdowns). */
     type: 'rx' | 'tx' | 'system' | 'error' | 'parsed' | 'parser-error' | 'warning';
     text: string;
     /** Full traceback of a parser error, shown when the line is expanded */

@@ -12,7 +12,16 @@ export const DEFAULT_PARSER_SCRIPT = String.raw`// ORYX live parser (JavaScript)
 //
 // Optional: setup() runs once when you connect. Top-level variables keep
 // their values between lines, e.g. to reassemble frames that span several lines.
-// The script runs in a sandboxed worker: no file access, no import / require.
+// The script runs in a sandboxed worker: no file or network access, no
+// import / require.
+//
+// Binary protocols: define parseBytes(chunk, ctx) instead (example at the
+// bottom). It gets the bytes exactly as read from the port, before any line
+// splitting, so a frame with 0D 0A in its payload or without a line ending
+// arrives intact; parse() is then not used.
+//   chunk  Uint8Array  the bytes of one read (a frame may span several chunks)
+//   ctx    { time, byteMs }  when the chunk was read (ms since 1970) and the
+//                            wire time per byte in ms
 
 let count = 0;
 
@@ -43,4 +52,21 @@ function parse(line, raw) {
 function hex(bytes) {
   return Array.from(bytes, b => b.toString(16).padStart(2, "0")).join(" ");
 }
+
+// Byte-stream example: STX (02) ... ETX (03) frames, whatever bytes are inside.
+// Uncomment to use it; parse() above is then ignored.
+//
+// let buf = [];
+// function parseBytes(chunk, ctx) {
+//   const out = [];
+//   for (const b of chunk) {
+//     if (b === 0x02) buf = [];
+//     buf.push(b);
+//     if (b === 0x03 && buf[0] === 0x02) {
+//       out.push("Frame, " + buf.length + " bytes: " + hex(buf));
+//       buf = [];
+//     }
+//   }
+//   return out;
+// }
 `;

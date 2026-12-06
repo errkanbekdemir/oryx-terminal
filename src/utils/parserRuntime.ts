@@ -55,6 +55,36 @@ const HARNESS = String.raw`(function () {
   var loadError = null, userParse = null, ready = false;
   var queue = [], qHead = 0, running = false;
 
+  // ─── No network: the script must not be able to send received data anywhere.
+  // Removed from the global object and its prototypes before the script runs.
+  function unavailable(what) {
+    return function () { throw new Error(what + " is not available in the parser"); };
+  }
+  function replace(obj, name, value) {
+    for (var p = obj; p; p = Object.getPrototypeOf(p)) {
+      try { if (Object.prototype.hasOwnProperty.call(p, name)) delete p[name]; } catch (e) {}
+    }
+    try { Object.defineProperty(obj, name, { value: value, writable: false, configurable: false }); } catch (e) {}
+  }
+  ["fetch", "XMLHttpRequest", "WebSocket", "WebSocketStream", "EventSource", "WebTransport", "importScripts",
+   "Worker", "SharedWorker", "BroadcastChannel", "caches"].forEach(function (n) { replace(self, n, undefined); });
+  if (self.navigator) ["serviceWorker", "sendBeacon"].forEach(function (n) { replace(self.navigator, n, undefined); });
+  // Code from strings could reach them again some other way (e.g. import())
+  var noEval = unavailable("Running code from a string (eval, new Function)");
+  noEval.prototype = Function.prototype; // "f instanceof Function" keeps working
+  [function () {}, async function () {}, function* () {}, async function* () {}].forEach(function (f) {
+    try { Object.defineProperty(Object.getPrototypeOf(f), "constructor", { value: noEval, writable: false, configurable: false }); } catch (e) {}
+  });
+  replace(self, "eval", noEval);
+  replace(self, "Function", noEval);
+  ["setTimeout", "setInterval"].forEach(function (k) {
+    var orig = self[k];
+    replace(self, k, function (fn) {
+      if (typeof fn !== "function") throw new TypeError(k + "() needs a function, code in a string is not run");
+      return orig.apply(self, arguments);
+    });
+  });
+
   function flush() {
     if (flushTimer) { clearT(flushTimer); flushTimer = 0; }
     lastFlush = nowMs();
@@ -215,7 +245,7 @@ const HARNESS = String.raw`(function () {
       queue[qHead++] = undefined;
       var item = { id: line.id, ts: line.ts, out: [], error: null, traceback: null };
       try {
-        var r = userParse(line.text, line.data);
+        var r = userParse(line);
         if (isThenable(r)) r = await r;
         item.out = normalize(r);
       } catch (e) {
@@ -237,11 +267,18 @@ const HARNESS = String.raw`(function () {
     if (loadError) { post({ type: "fatal", message: loadError.message, traceback: loadError.traceback }); return; }
     var user;
     try { user = lookup(); } catch (e) { var d0 = describe(e); post({ type: "fatal", message: d0.message, traceback: d0.traceback }); return; }
-    if (typeof user.parse !== "function") {
-      post({ type: "fatal", message: "The script must define a function parse(line, raw)", traceback: "" });
+    // parseBytes (raw chunks, before line splitting) wins over parse (lines)
+    var pb = user.parseBytes, pl = user.parse, mode;
+    if (typeof pb === "function") {
+      mode = "bytes";
+      userParse = function (l) { return pb(l.data, { time: l.time, byteMs: l.byteMs }); };
+    } else if (typeof pl === "function") {
+      mode = "lines";
+      userParse = function (l) { return pl(l.text, l.data); };
+    } else {
+      post({ type: "fatal", message: "The script must define a function parse(line, raw) or parseBytes(chunk, ctx)", traceback: "" });
       return;
     }
-    userParse = user.parse;
     if (typeof user.setup === "function") {
       try {
         var s = user.setup();
@@ -255,7 +292,7 @@ const HARNESS = String.raw`(function () {
     }
     ready = true;
     flush();
-    post({ type: "ready" });
+    post({ type: "ready", mode: mode });
   }
 
   self.__oryxInit = function (lookup) {
@@ -270,9 +307,9 @@ const HARNESS = String.raw`(function () {
     });
   };
 })();
-// parse / setup are looked up by name when the session starts, after the
-// script below has run: they may be functions, or let/const bindings
-self.__oryxInit(function () { return { parse: typeof parse === "undefined" ? undefined : parse, setup: typeof setup === "undefined" ? undefined : setup }; });
+// parse / parseBytes / setup are looked up by name when the session starts,
+// after the script below has run: they may be functions, or let/const bindings
+self.__oryxInit(function () { return { parse: typeof parse === "undefined" ? undefined : parse, parseBytes: typeof parseBytes === "undefined" ? undefined : parseBytes, setup: typeof setup === "undefined" ? undefined : setup }; });
 `;
 
 const HARNESS_LINES = HARNESS.split('\n').length - 1;
@@ -299,19 +336,36 @@ const RESERVED_NAMES = new Set([
     'self', 'globalThis', 'postMessage', 'addEventListener', 'setTimeout', 'clearTimeout',
     'location', 'Date', 'TextDecoder', 'Uint8Array', 'ArrayBuffer', 'Array', 'Object', 'String',
     'Number', 'Symbol', 'Error', 'TypeError', 'RegExp', 'JSON', 'Math', '__oryxInit',
+    // Removed or replaced by the harness (no network, no code from strings)
+    'setInterval', 'eval', 'Function', 'fetch', 'XMLHttpRequest', 'WebSocket', 'WebSocketStream',
+    'EventSource', 'WebTransport', 'importScripts', 'Worker', 'SharedWorker', 'BroadcastChannel', 'caches',
 ]);
 
-/** Top-level (unindented) declarations that would break the worker */
-function reservedNameError(script: string): ParserError | null {
+// import(...), also with comments in between: /* */, // and the HTML-like
+// <!-- / --> that classic scripts accept, ended by any JS line terminator
+const IMPORT_CALL = /(?<![\w$.])import(?:\s|\/\*[\s\S]*?\*\/|(?:\/\/|<!--|-->)[^\n\r\u2028\u2029]*)*\(/;
+
+function scriptError(lines: string[], i: number, text: string): ParserError {
+    const message = `line ${i + 1}: ${text}`;
+    return { message, traceback: `${SCRIPT_NAME}, line ${i + 1}\n    ${lines[i].replace(/\t/g, ' ').trimEnd()}\n${message}` };
+}
+
+/** Problems found before running: top-level (unindented) declarations that
+ *  would break the worker, and import(), which could load code from the network */
+function checkScript(script: string): ParserError | null {
     const lines = script.split('\n');
     const decl = /^(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)|^(?:var|let|const|class)\s+([A-Za-z_$][\w$]*)/;
     for (let i = 0; i < lines.length; i++) {
         const m = decl.exec(lines[i]);
         const name = m && (m[1] ?? m[2]);
         if (name && RESERVED_NAMES.has(name)) {
-            const message = `line ${i + 1}: "${name}" is a built-in name the parser needs, please rename it`;
-            return { message, traceback: `${SCRIPT_NAME}, line ${i + 1}\n    ${lines[i].replace(/\t/g, ' ').trimEnd()}\n${message}` };
+            return scriptError(lines, i, `"${name}" is a built-in name the parser reserves, please rename it`);
         }
+    }
+    const imp = IMPORT_CALL.exec(script);
+    if (imp) {
+        const i = script.slice(0, imp.index).split('\n').length - 1;
+        return scriptError(lines, i, 'import() is not available in the parser (no network or file access)');
     }
     return null;
 }
@@ -326,9 +380,15 @@ export interface ParserHandlers {
 }
 
 interface BatchMessage { type: 'batch'; items: ParserOutputItem[]; logs: string[] }
-type WorkerMessage = BatchMessage | { type: 'ready' } | { type: 'fatal'; message: string; traceback: string };
+type WorkerMessage = BatchMessage | { type: 'ready'; mode: ParserMode } | { type: 'fatal'; message: string; traceback: string };
+
+/** 'lines': parse(line, raw) per finished line; 'bytes': parseBytes(chunk, ctx)
+ *  per chunk as read from the port, before any line splitting */
+export type ParserMode = 'lines' | 'bytes';
 
 export class ParserSession {
+    /** Known once start() resolved */
+    mode: ParserMode = 'lines';
     private readonly worker: Worker;
     private readonly url: string;
     private readonly handlers: ParserHandlers;
@@ -353,8 +413,8 @@ export class ParserSession {
     /** Loads the script and runs setup(); rejects with a ParserError */
     static start(script: string, handlers: ParserHandlers): Promise<ParserSession> {
         return new Promise((resolve, reject) => {
-            const reserved = reservedNameError(script);
-            if (reserved) { reject(reserved); return; }
+            const problem = checkScript(script);
+            if (problem) { reject(problem); return; }
             let s: ParserSession;
             try {
                 s = new ParserSession(script, handlers);
@@ -384,6 +444,7 @@ export class ParserSession {
                 else if (d.type === 'fatal' && !ready) fail({ message: d.message, traceback: d.traceback });
                 else if (d.type === 'ready' && !ready) {
                     ready = true;
+                    s.mode = d.mode;
                     clearTimeout(timer);
                     s.watchdog = window.setInterval(() => s.check(), WATCHDOG_MS);
                     resolve(s);
@@ -392,6 +453,8 @@ export class ParserSession {
             s.worker.postMessage({ type: 'start' });
         });
     }
+
+    private get fnName() { return this.mode === 'bytes' ? 'parseBytes()' : 'parse()'; }
 
     private handleBatch(d: BatchMessage) {
         if (this.dead) return;
@@ -406,7 +469,7 @@ export class ParserSession {
     /** Hands finished RX lines to the script. Never waits. */
     feed(lines: ParserFeedLine[]) {
         if (this.dead || this.stopped) return;
-        const send: { id: string; ts: string; text: string; data: Uint8Array }[] = [];
+        const send: { id: string; ts: string; text: string; data: Uint8Array; time: number; byteMs: number }[] = [];
         const transfer: ArrayBuffer[] = [];
         for (const line of lines) {
             if (this.pending.size >= QUEUE_CAPACITY) {
@@ -416,7 +479,7 @@ export class ParserSession {
             if (this.pending.size === 0) this.lastHeard = Date.now();
             this.pending.set(line.id, line.ts);
             const data = Uint8Array.from(line.data);
-            send.push({ id: line.id, ts: line.ts, text: line.text, data });
+            send.push({ id: line.id, ts: line.ts, text: line.text, data, time: line.time ?? Date.now(), byteMs: line.byteMs ?? 0 });
             transfer.push(data.buffer);
         }
         if (send.length > 0) this.worker.postMessage({ type: 'feed', lines: send }, transfer);
@@ -437,13 +500,13 @@ export class ParserSession {
         if (waited >= HANG_LIMIT_MS) {
             if (this.stopped) { this.kill(); return; }
             this.kill();
-            this.handlers.onExit(`parse() did not return within ${HANG_LIMIT_MS / 1000} s, so the parser was stopped. Reconnect to restart it.`);
+            this.handlers.onExit(`${this.fnName} did not return within ${HANG_LIMIT_MS / 1000} s, so the parser was stopped. Reconnect to restart it.`);
         } else if (waited >= SLOW_WARN_MS && !this.slowWarned) {
             this.slowWarned = true;
             if (now - this.lastSlowWarn >= SLOW_WARN_EVERY_MS) {
                 this.lastSlowWarn = now;
                 const ts = this.pending.values().next().value;
-                this.handlers.onLog(`parse() is taking more than ${SLOW_WARN_MS / 1000} s on the line from ${ts}`);
+                this.handlers.onLog(`${this.fnName} is taking more than ${SLOW_WARN_MS / 1000} s on the ${this.mode === 'bytes' ? 'data' : 'line'} from ${ts}`);
             }
         }
     }

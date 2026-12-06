@@ -250,7 +250,7 @@ export function ParserPanel({ isOpen, onClose }: ParserPanelProps) {
                         </div>
                         <CodeEditor value={script} onChange={setScript} />
                         <p className="text-[10px] text-gray-400 dark:text-gray-500 italic mt-1.5">
-                            Define <code className="font-mono not-italic">parse(line, raw)</code> returning a string, an array of strings, or null. Optional <code className="font-mono not-italic">setup()</code> runs once on connect.
+                            Define <code className="font-mono not-italic">parse(line, raw)</code> returning a string, an array of strings, or null. For binary protocols define <code className="font-mono not-italic">parseBytes(chunk, ctx)</code> instead: raw chunks, before line splitting. Optional <code className="font-mono not-italic">setup()</code> runs once on connect.
                         </p>
                     </section>
 
@@ -316,7 +316,7 @@ export function ParserPanel({ isOpen, onClose }: ParserPanelProps) {
                                     <pre className="text-red-700 dark:text-red-300 whitespace-pre-wrap break-all">{testResult.traceback.replace(/\n+$/, '')}</pre>
                                 )}
                                 {!testResult.error && testResult.out.length === 0 && (
-                                    <div className="text-gray-500 dark:text-gray-400 italic">parse() returned nothing — this line would not be logged.</div>
+                                    <div className="text-gray-500 dark:text-gray-400 italic">The parser returned nothing — nothing would be logged for this input.</div>
                                 )}
                             </div>
                         )}

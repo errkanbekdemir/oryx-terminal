@@ -14,12 +14,15 @@ export interface ParserTestResult {
     stderr: string[];
 }
 
-/** One finished RX line handed to the parser */
+/** One finished RX line (or, for parseBytes, one raw chunk) handed to the parser */
 export interface ParserFeedLine {
     id: string;
     ts: string;
     text: string;
     data: number[];
+    /** parseBytes ctx: when the port read the chunk (ms since epoch) and the wire time per byte */
+    time?: number;
+    byteMs?: number;
 }
 
 /** Result of parse() for one line */
