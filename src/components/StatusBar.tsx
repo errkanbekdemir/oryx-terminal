@@ -153,6 +153,9 @@ export function StatusBar({
     const fitsWide = notMeasuredYet || containerWidth >= leftSectionWidth + rightSectionWidth + MIN_SECTION_GAP;
     const fitsMedium = notMeasuredYet || containerWidth >= Math.max(leftSectionWidth, rightSectionWidth);
     const layout: 'wide' | 'medium' | 'narrow' = fitsWide ? 'wide' : fitsMedium ? 'medium' : 'narrow';
+    // The probes measure the bar's smallest form. With this much to spare the
+    // normal spacing fits too (6 gaps a side at 6px more each, plus the full label).
+    const roomy = notMeasuredYet || containerWidth >= leftSectionWidth + rightSectionWidth + MIN_SECTION_GAP + 72 + 150;
 
     // ─── The eight logical groups, each an atomic unit for reflow ──────────
 
@@ -170,7 +173,7 @@ export function StatusBar({
                 : <span className={`w-1.5 h-1.5 shrink-0 rounded-full ${isConnected ? 'bg-green-500 animate-pulse' : 'bg-gray-400'}`} />
             }
             {remoteLabel && <Globe size={10} className="shrink-0" />}
-            <span className={`truncate min-w-0 ${compact ? 'max-w-[110px]' : 'max-w-[220px]'}`} title={remoteLabel ? `Remote (encrypted): ${remoteLabel}` : isConnected ? selectedPort : undefined}>
+            <span className={`truncate min-w-0 ${compact ? 'max-w-[72px]' : 'max-w-[220px]'}`} title={remoteLabel ? `Remote (encrypted): ${remoteLabel}` : isConnected ? selectedPort : undefined}>
                 {isReconnecting
                     ? `Reconnecting ${reconnectElapsed}s${reconnectTimeoutSec > 0 ? `/${reconnectTimeoutSec}s` : ''}...`
                     : isConnected ? (remoteLabel ?? selectedPort) : 'Disconnected'
@@ -351,8 +354,10 @@ export function StatusBar({
     // (uniform spacing, no internal stretch) — the only flexible space in the
     // whole bar lives between these two, never between individual controls.
 
-    const leftSection = (compact: boolean) => (
-        <div className="flex items-center gap-3 min-w-0">
+    // `tight` narrows the spacing between groups; with `compact` it is the
+    // smallest form of the bar, used for the fit test and for narrow windows.
+    const leftSection = (compact: boolean, tight: boolean) => (
+        <div className={`flex items-center min-w-0 ${tight ? 'gap-1.5' : 'gap-3'}`}>
             {connection(compact)}
             <Divider />
             {uartConfigGroup}
@@ -363,8 +368,8 @@ export function StatusBar({
         </div>
     );
 
-    const rightSectionGroup = (
-        <div className="flex items-center gap-3 shrink-0">
+    const rightSection = (tight: boolean) => (
+        <div className={`flex items-center shrink-0 ${tight ? 'gap-1.5' : 'gap-3'}`}>
             {viewGroup}
             <Divider />
             {autoGroup}
@@ -386,13 +391,13 @@ export function StatusBar({
         // internal spacing staying fixed (gap-3 above), never stretched.
         rows = [
             <div key="row1" className={`${rowClass} justify-between gap-4`}>
-                {leftSection(false)}
-                {rightSectionGroup}
+                {leftSection(false, !roomy)}
+                {rightSection(!roomy)}
             </div>,
         ];
     } else if (layout === 'medium') {
         rows = [
-            <div key="row1" className={`${rowClass} gap-3`}>{leftSection(false)}</div>,
+            <div key="row1" className={`${rowClass} gap-3`}>{leftSection(false, false)}</div>,
             <div key="row2" className={`${rowClass} gap-3`}>
                 {viewGroup}
                 <Divider />
@@ -442,8 +447,8 @@ export function StatusBar({
             ref={containerRef}
             className="relative flex flex-col px-4 py-1 bg-white dark:bg-[#1a1c20] border-t border-gray-200 dark:border-[#303339] text-gray-600 dark:text-gray-400 select-none z-30 transition-colors duration-200"
         >
-            <div ref={leftProbeRef} className={probeClass} aria-hidden="true">{leftSection(true)}</div>
-            <div ref={rightProbeRef} className={probeClass} aria-hidden="true">{rightSectionGroup}</div>
+            <div ref={leftProbeRef} className={probeClass} aria-hidden="true">{leftSection(true, true)}</div>
+            <div ref={rightProbeRef} className={probeClass} aria-hidden="true">{rightSection(true)}</div>
 
             {rows}
         </div>
