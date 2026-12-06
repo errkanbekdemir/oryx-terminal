@@ -989,19 +989,11 @@ function App() {
     const interval = setInterval(() => {
       const now = Date.now();
 
-      // parseBytes output for a line that isn't ending: shown without it
-      if (bytesChunksRef.current.length > 0) releaseHeldChunks(now - BYTES_HOLD_MS);
-      // Log lines whose parser answer arrived (or waited long enough)
-      writeLog();
-
-      if (breakModeRef.current === 'timeout' && bufferRef.current.length > 0) {
-        if (now - lastReceiveTime.current > breakAfterTimeoutMsRef.current) {
-          flushBuffer('complete');
-          return;
-        }
-      }
-
-      if (bufferRef.current.length > 0) {
+      const timedOut = breakModeRef.current === 'timeout' && bufferRef.current.length > 0
+        && now - lastReceiveTime.current > breakAfterTimeoutMsRef.current;
+      if (timedOut) {
+        flushBuffer('complete');
+      } else if (bufferRef.current.length > 0) {
         // An incomplete line (no matching EOL yet) is shown once RX has been
         // idle this long, so prompts appear promptly — but as an open line
         // that the rest of the line is appended to, not a line break.
@@ -1012,6 +1004,13 @@ function App() {
         const isOversize = bufferRef.current.length > MAX_OPEN_LINE;
         flushBuffer(isStale || isOversize ? 'partial' : 'wait');
       }
+
+      // parseBytes output for a line that isn't ending: shown without it.
+      // After the flush, so the unfinished line it goes under is on screen
+      // first (a hidden window's timer runs far less often than every 16 ms).
+      if (bytesChunksRef.current.length > 0) releaseHeldChunks(now - BYTES_HOLD_MS);
+      // Log lines whose parser answer arrived (or waited long enough)
+      writeLog();
     }, 16);
     return () => clearInterval(interval);
   }, [flushBuffer, writeLog, releaseHeldChunks]);
