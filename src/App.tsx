@@ -478,7 +478,8 @@ function App() {
       if (i === -1 || q[i].heldAt! > cutoff) break;
       // Answers come in order: unanswered chunks ahead of it were skipped
       const c = q.splice(0, i + 1)[i];
-      parserPendingRef.current.set(c.id, { entryId: open && !open.hidden ? open.id : null, tsCap: open?.timestamp });
+      // Dated when its chunk was read: the line it sits under may have begun long before
+      parserPendingRef.current.set(c.id, { entryId: open && !open.hidden ? open.id : null });
       parserOutputRef.current([c.held!]);
     }
   }, []);
