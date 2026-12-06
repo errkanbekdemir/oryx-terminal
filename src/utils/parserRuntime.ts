@@ -67,7 +67,7 @@ const HARNESS = String.raw`(function () {
     try { Object.defineProperty(obj, name, { value: value, writable: false, configurable: false }); } catch (e) {}
   }
   ["fetch", "XMLHttpRequest", "WebSocket", "WebSocketStream", "EventSource", "WebTransport", "importScripts",
-   "Worker", "SharedWorker", "BroadcastChannel", "caches"].forEach(function (n) { replace(self, n, undefined); });
+   "Worker", "SharedWorker", "BroadcastChannel", "caches", "FontFace", "fonts"].forEach(function (n) { replace(self, n, undefined); });
   if (self.navigator) ["serviceWorker", "sendBeacon"].forEach(function (n) { replace(self.navigator, n, undefined); });
   // Code from strings could reach them again some other way (e.g. import())
   var noEval = unavailable("Running code from a string (eval, new Function)");
@@ -338,7 +338,7 @@ const RESERVED_NAMES = new Set([
     'Number', 'Symbol', 'Error', 'TypeError', 'RegExp', 'JSON', 'Math', '__oryxInit',
     // Removed or replaced by the harness (no network, no code from strings)
     'setInterval', 'eval', 'Function', 'fetch', 'XMLHttpRequest', 'WebSocket', 'WebSocketStream',
-    'EventSource', 'WebTransport', 'importScripts', 'Worker', 'SharedWorker', 'BroadcastChannel', 'caches',
+    'EventSource', 'WebTransport', 'importScripts', 'Worker', 'SharedWorker', 'BroadcastChannel', 'caches', 'FontFace', 'fonts',
 ]);
 
 // import(...), also with comments in between: /* */, // and the HTML-like
