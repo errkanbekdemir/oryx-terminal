@@ -464,6 +464,8 @@ function App() {
         pending.set(c.id, { entryId: anchor, slot: pushLog('', true), tsCap: lineTs });
       }
     }
+    // Answers that never come (skipped when the parser fell behind)
+    while (pending.size > 20000) pending.delete(pending.keys().next().value!);
   }, [pushLog]);
 
   // parseBytes answers held longer than `cutoff` (or all): shown now, under
