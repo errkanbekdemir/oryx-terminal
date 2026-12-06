@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, ReactNode } from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { Command, Sun, Moon, Settings as SettingsIcon, Trash2, RefreshCw, FileText, Pin, Globe, FolderOpen } from 'lucide-react';
+import { Command, Sun, Moon, Settings as SettingsIcon, Trash2, RefreshCw, FileText, Pin, Globe, FolderOpen, Braces, X } from 'lucide-react';
 import { Dropdown } from './Dropdown';
 import { useSettings } from '../contexts/SettingsContext';
 import { useModemLines } from '../hooks/useModemLines';
+import { ParserStatus } from '../utils/parserTypes';
 
 const FC_LABELS: Record<string, string> = {
     none: 'None',
@@ -100,6 +101,7 @@ interface StatusBarProps {
     isReconnecting: boolean;
     reconnectElapsed: number;
     remoteLabel: string | null;
+    parserStatus: ParserStatus;
     onOpenSettings: () => void;
     onClear: () => void;
     onOpenHelp: () => void;
@@ -110,10 +112,14 @@ export function StatusBar({
     isReconnecting,
     reconnectElapsed,
     remoteLabel,
+    parserStatus,
     onOpenSettings,
     onClear,
     onOpenHelp,
 }: StatusBarProps) {
+    const [parserInfoOpen, setParserInfoOpen] = useState(false);
+    useEffect(() => { if (parserStatus.state === 'off') setParserInfoOpen(false); }, [parserStatus.state]);
+
     const {
         theme, setTheme, viewMode, setViewMode,
         autoScroll, setAutoScroll, alwaysOnTop, setAlwaysOnTop, showMacros, setShowMacros,
@@ -192,6 +198,55 @@ export function StatusBar({
                 <span className="opacity-50 font-normal">FC:</span> {getFlowControlLabel()}
             </span>
         </div>
+    );
+
+    // PARSER ON / PARSER ERROR — click for the last error
+    const parserFailed = parserStatus.state === 'failed';
+    const parserGroup = parserStatus.state === 'off' ? null : (
+        <button
+            onClick={() => setParserInfoOpen(o => !o)}
+            className={`flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold leading-none border transition-colors ${parserFailed
+                ? 'text-red-600 dark:text-red-400 bg-red-500/10 border-red-300/60 dark:border-red-900/40 hover:bg-red-500/20'
+                : 'text-cyan-700 dark:text-cyan-400 bg-cyan-500/5 dark:bg-cyan-500/10 border-cyan-200/60 dark:border-cyan-900/30 hover:bg-cyan-500/15'
+                }`}
+            title={parserFailed ? 'The parser is not running — click for the error' : 'Live JavaScript parser is running — click for details'}
+        >
+            <Braces size={10} />
+            {parserFailed ? 'PARSER ERROR' : 'PARSER ON'}
+        </button>
+    );
+
+    const shownError = parserStatus.state === 'failed' ? parserStatus.error
+        : parserStatus.state === 'running' ? parserStatus.lastError : undefined;
+    const parserInfo = parserInfoOpen && parserStatus.state !== 'off' && (
+        <>
+            <div className="fixed inset-0 z-40" onClick={() => setParserInfoOpen(false)} />
+            <div className="absolute bottom-full left-4 mb-2 z-50 w-[min(560px,calc(100vw-2rem))] rounded-xl border border-gray-200 dark:border-[#303339] bg-white dark:bg-[#25282e] shadow-2xl select-text">
+                <div className="flex items-center justify-between px-3 py-2 border-b border-gray-100 dark:border-[#303339]">
+                    <span className="text-[11px] font-bold text-gray-700 dark:text-gray-200">
+                        {parserStatus.state === 'running' ? 'Parser running' : 'Parser not running'}
+                    </span>
+                    <button onClick={() => setParserInfoOpen(false)} className="p-0.5 rounded text-gray-400 hover:text-gray-700 dark:hover:text-gray-200">
+                        <X size={12} />
+                    </button>
+                </div>
+                <div className="px-3 py-2 text-[11px]">
+                    {shownError ? (
+                        <>
+                            <div className="text-gray-500 dark:text-gray-400 mb-1">Last error</div>
+                            <div className="font-mono text-red-600 dark:text-red-400 break-words">{shownError.message}</div>
+                            {shownError.traceback && (
+                                <pre className="mt-2 max-h-60 overflow-auto custom-scrollbar p-2 rounded-md bg-red-500/5 border border-red-500/20 font-mono text-[10px] leading-snug text-red-700 dark:text-red-300 whitespace-pre-wrap break-all">
+                                    {shownError.traceback.replace(/\n+$/, '')}
+                                </pre>
+                            )}
+                        </>
+                    ) : (
+                        <div className="text-gray-500 dark:text-gray-400">No errors so far.</div>
+                    )}
+                </div>
+            </div>
+        </>
     );
 
     const outputSignalsGroup = (
@@ -361,6 +416,7 @@ export function StatusBar({
             {connection(compact)}
             <Divider />
             {uartConfigGroup}
+            {parserGroup}
             <Divider />
             {outputSignalsGroup}
             <Divider />
@@ -416,6 +472,7 @@ export function StatusBar({
                 {connection(false)}
                 <Divider />
                 {uartConfigGroup}
+                {parserGroup}
             </div>,
             <div key="row2" className={`${rowClass} gap-3`}>
                 {outputSignalsGroup}
@@ -451,6 +508,7 @@ export function StatusBar({
             <div ref={rightProbeRef} className={probeClass} aria-hidden="true">{rightSection(true)}</div>
 
             {rows}
+            {parserInfo}
         </div>
     );
 }

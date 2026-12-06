@@ -10,8 +10,19 @@ import { Sender, parseInput } from './components/Sender';
 import { MacroPanel, Macro, MacroLineEnding } from './components/MacroPanel';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { HelpOverlay } from './components/HelpOverlay';
+import { ParserPanel } from './components/ParserPanel';
 import { useSettings } from './contexts/SettingsContext';
 import { parseAnsi, AnsiState, DEFAULT_ANSI_STATE } from './utils/ansiParser';
+import { ParserFeedLine, ParserOutputItem, ParserStatus, toParserError } from './utils/parserTypes';
+import { ParserSession } from './utils/parserRuntime';
+
+// An RX line handed to the parser waits this long for its answer before it
+// is written to the log file anyway (so a slow or stopped parser can't hold
+// the file back)
+const PARSE_WAIT_MS = 2000;
+// parseBytes(): an answer for bytes of a line that hasn't ended yet waits this
+// long for the line, then is shown anyway (a protocol without line ends)
+const BYTES_HOLD_MS = 100;
 import './App.css';
 
 interface SerialPayload {
@@ -35,6 +46,12 @@ const generateId = () =>
 const getTimestamp = (at?: number) => {
   const now = at === undefined ? new Date() : new Date(at);
   return `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}:${now.getSeconds().toString().padStart(2, '0')}.${now.getMilliseconds().toString().padStart(3, '0')}`;
+};
+
+/** The earlier of two getTimestamp() values (one may be just past midnight) */
+const earlierTimestamp = (a: string, b: string) => {
+  const wrapped = (a.startsWith('23') && b.startsWith('00')) || (a.startsWith('00') && b.startsWith('23'));
+  return (a <= b) !== wrapped ? a : b;
 };
 
 function formatLogLine(type: 'rx' | 'tx', bytes: number[], viewMode: string, timestamp: string = getTimestamp()): string {
@@ -68,10 +85,36 @@ function formatLogLine(type: 'rx' | 'tx', bytes: number[], viewMode: string, tim
   return `[${timestamp}] ${type.toUpperCase()}  ${formatted}\n`;
 }
 
+/** Log-file line for live parser output: PRS (parsed), ERR (error, with its
+ *  traceback indented below), WRN (parser messages) */
+function formatParserLogLine(tag: 'PRS' | 'ERR' | 'WRN', text: string, timestamp: string, detail?: string): string {
+  let line = `[${timestamp}] ${tag} ${text}\n`;
+  if (detail) {
+    for (const d of detail.replace(/\n+$/, '').split('\n')) line += `               | ${d}\n`;
+  }
+  return line;
+}
+
 // An RX line still waiting for its EOL is shown early but kept "open"; past
 // this size it is closed anyway so a stream with no EOL can't grow one line
 // forever. Large enough for big timeout-delimited binary frames.
 const MAX_OPEN_LINE = 65536;
+
+/** Log-file text for a parser line */
+function parserLogText(type: 'parsed' | 'parser-error' | 'warning', text: string, timestamp: string, detail?: string): string {
+  return formatParserLogLine(type === 'parsed' ? 'PRS' : type === 'parser-error' ? 'ERR' : 'WRN', text, timestamp, detail);
+}
+
+/** One entry of the ordered log-file queue */
+interface LogSlot {
+  text: string;
+  /** false while waiting for the parser's answer to this line */
+  ready: boolean;
+  deadline: number;
+  /** The parser's output for this line, written right after it */
+  after?: string;
+  written?: boolean;
+}
 
 // Hard cap on raw RX bytes awaiting flush — beyond this the oldest bytes are
 // dropped so a stalled flush (e.g. slow log write) can't grow memory unbounded.
@@ -117,7 +160,7 @@ function App() {
     halfDuplexPreDelayMs, halfDuplexPostDelayMs,
     setSelectedPort, logPath, setLogPath,
     isLogging, setIsLogging, autoReconnect, reconnectTimeoutSec,
-    maxLines,
+    maxLines, parserScript, parserEnabled, parserShowRaw,
   } = useSettings();
 
   const [termBuf, setTermBuf] = useState<TerminalBuffer>({ lines: [], trimmed: 0 });
@@ -128,10 +171,14 @@ function App() {
   const [isResizing, setIsResizing] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isHelpOpen, setIsHelpOpen] = useState(false);
+  const [isParserOpen, setIsParserOpen] = useState(false);
+  const [parserStatus, setParserStatus] = useState<ParserStatus>({ state: 'off' });
   // Set while connected to another Oryx's share instead of a local port
   const [remoteLabel, setRemoteLabel] = useState<string | null>(null);
   useEffect(() => {
     if (!isConnected && !isReconnecting) setRemoteLabel(null);
+    // The parser is only editable while disconnected
+    else setIsParserOpen(false);
   }, [isConnected, isReconnecting]);
 
   // Buffers
@@ -272,12 +319,9 @@ function App() {
   const rxConsumedRef = useRef(0);
   const rxMarksRef = useRef<{ end: number; ts: number; byteMs: number }[]>([]);
   const lastRxStampRef = useRef(0);
-  const addLog = useCallback((text: string, type: LogEntry['type'], originalData?: number[], at?: number): LogEntry => {
-    const ansiStart = ansiStateRef.current;
-    ansiStateRef.current = parseAnsi(text, ansiStart).state;
-    const entry: LogEntry = { id: generateId(), timestamp: getTimestamp(at), type, text, originalData, ansiStart };
-    // One state update per burst instead of one array copy per line —
-    // with a large display limit, per-line copies made fast streams crawl.
+  // One state update per burst instead of one array copy per line —
+  // with a large display limit, per-line copies made fast streams crawl.
+  const queueEntry = useCallback((entry: LogEntry) => {
     pendingLinesRef.current.push(entry);
     if (pendingLinesRef.current.length === 1) {
       queueMicrotask(() => {
@@ -285,13 +329,166 @@ function App() {
         if (batch.length > 0) setTermBuf(prev => pushLines(prev, batch, maxLinesRef.current));
       });
     }
+  }, []);
+
+  const addLog = useCallback((text: string, type: LogEntry['type'], originalData?: number[], at?: number): LogEntry => {
+    const ansiStart = ansiStateRef.current;
+    ansiStateRef.current = parseAnsi(text, ansiStart).state;
+    const entry: LogEntry = { id: generateId(), timestamp: getTimestamp(at), type, text, originalData, ansiStart };
+    queueEntry(entry);
     return entry;
+  }, [queueEntry]);
+
+  // ─── Live JavaScript parser ───────────────────────────────────────────────
+  // Lines are fed only while `parserFeedingRef` is set; output is accepted
+  // from the latest session only (it may still drain after a disconnect).
+  const parserFeedingRef = useRef(false);
+  const parserRef = useRef<ParserSession | null>(null);
+  const parserSessionRef = useRef(0);
+  // false = show only the parser's output, not the raw RX lines
+  const parserShowRawRef = useRef(true);
+  const parserFeedRef = useRef<ParserFeedLine[]>([]);
+  const parserSeqRef = useRef(0);
+  // Lines handed to the parser and not answered yet: where their output goes
+  // on screen (the RX entry, null if raw lines are hidden) and in the file
+  // `tsCap`: parseBytes output is dated no later than the line written after it
+  const parserPendingRef = useRef(new Map<string, { entryId: string | null; slot?: LogSlot; tsCap?: string }>());
+  // parseBytes: chunks handed over whose output has no place yet, in stream
+  // order. `end`: stream offset after the chunk. `held`: its answer, waiting
+  // for the line holding the chunk's last bytes to be complete.
+  const bytesChunksRef = useRef<{ id: string; end: number; held?: ParserOutputItem; heldAt?: number }[]>([]);
+  // The last RX line handed to the log file: where it ends in the stream, its row on screen
+  const loggedRxRef = useRef<{ end: number; entryId: string | null }>({ end: 0, entryId: null });
+
+  // ─── Ordered log file ─────────────────────────────────────────────────────
+  // Every log-file line goes through this queue, in order. An RX line that
+  // went to the parser waits for its answer, so PRS/ERR lines land right
+  // under their source line instead of after later lines.
+  const logQueueRef = useRef<LogSlot[]>([]);
+
+  const pushLog = useCallback((text: string, waitForParser = false): LogSlot | undefined => {
+    if (!isLoggingRef.current) return undefined;
+    const slot: LogSlot = { text, ready: !waitForParser, deadline: Date.now() + PARSE_WAIT_MS };
+    logQueueRef.current.push(slot);
+    return slot;
+  }, []);
+
+  // Writes every slot at the head of the queue that is ready (or waited long enough)
+  const writeLog = useCallback(() => {
+    const q = logQueueRef.current;
+    if (q.length === 0) return;
+    if (!isLoggingRef.current) { q.length = 0; return; }
+    if (!logPathRef.current) return; // a new log file's path is still being created
+    const now = Date.now();
+    let n = 0;
+    let text = '';
+    while (n < q.length && (q[n].ready || now >= q[n].deadline)) {
+      text += q[n].text + (q[n].after ?? '');
+      q[n].written = true;
+      n++;
+    }
+    if (n === 0) return;
+    q.splice(0, n);
+    invoke('log_to_file', { path: logPathRef.current, data: Array.from(new TextEncoder().encode(text)) })
+      .catch(e => {
+        console.error('Failed to log:', e);
+        if (isLoggingRef.current) {
+          isLoggingRef.current = false;
+          addLog(`Log Error: ${e}`, 'error');
+          setIsLogging(false);
+        }
+      });
+  }, [addLog, setIsLogging]);
+
+  // Parser messages that belong to no particular line (warnings, start/stop errors)
+  // Parser lines never touch the RX ANSI state (a color set by the device
+  // must not leak into them)
+  const addParserLine = useCallback((type: 'parsed' | 'parser-error' | 'warning', text: string, timestamp = getTimestamp(), detail?: string) => {
+    const entry: LogEntry = { id: generateId(), timestamp, type, text, detail: detail || undefined, ansiStart: DEFAULT_ANSI_STATE };
+    queueEntry(entry);
+    pushLog(parserLogText(type, text, timestamp, detail));
+  }, [queueEntry, pushLog]);
+
+  // Shows parser output right under its source line (and under output that
+  // line already got), not at the bottom where newer lines may be by now
+  const insertParserEntries = useCallback((groups: { anchor: string | null; entries: LogEntry[] }[]) => {
+    const later: { anchor: string; entries: LogEntry[] }[] = [];
+    const pend = pendingLinesRef.current;
+    for (const g of groups) {
+      if (!g.anchor) { g.entries.forEach(queueEntry); continue; }
+      // Source still waiting to be rendered: insert into that batch
+      const i = pend.findIndex(l => l.id === g.anchor);
+      if (i !== -1) {
+        let at = i + 1;
+        while (at < pend.length && pend[at].source === g.anchor) at++;
+        pend.splice(at, 0, ...g.entries);
+      } else {
+        later.push({ anchor: g.anchor, entries: g.entries });
+      }
+    }
+    if (later.length === 0) return;
+    setTermBuf(prev => {
+      let lines: LogEntry[] | null = null;
+      const tail: LogEntry[] = [];
+      for (const g of later) {
+        const arr = lines ?? prev.lines;
+        let i = arr.length - 1;
+        const stop = Math.max(0, arr.length - 5000);
+        while (i >= stop && arr[i].id !== g.anchor) i--;
+        if (i < stop) { tail.push(...g.entries); continue; } // trimmed or cleared meanwhile
+        if (!lines) lines = prev.lines.slice();
+        let at = i + 1;
+        while (at < lines.length && lines[at].source === g.anchor) at++;
+        lines.splice(at, 0, ...g.entries);
+      }
+      return pushLines(lines ? { lines, trimmed: prev.trimmed } : prev, tail, maxLinesRef.current);
+    });
+  }, [queueEntry]);
+
+  // parseBytes: output of the chunks that ended before the RX line ending at
+  // `end` goes right above that line (under the lines complete by then), on
+  // screen and in the log file — also when several chunks were read in one go
+  const placeChunksBefore = useCallback((end: number, lineTs: string) => {
+    const q = bytesChunksRef.current;
+    let n = 0;
+    while (n < q.length && q[n].end < end) n++;
+    if (n === 0) return;
+    const pending = parserPendingRef.current;
+    const anchor = loggedRxRef.current.entryId;
+    for (const c of q.splice(0, n)) {
+      if (c.held) {
+        pending.set(c.id, { entryId: anchor, tsCap: lineTs });
+        parserOutputRef.current([c.held]);
+      } else {
+        // Not answered yet: a place in the log file that waits for it
+        pending.set(c.id, { entryId: anchor, slot: pushLog('', true), tsCap: lineTs });
+      }
+    }
+    // Answers that never come (skipped when the parser fell behind)
+    while (pending.size > 20000) pending.delete(pending.keys().next().value!);
+  }, [pushLog]);
+
+  // parseBytes answers held longer than `cutoff` (or all): shown now, under
+  // the unfinished line their bytes are in
+  const releaseHeldChunks = useCallback((cutoff = Infinity) => {
+    const q = bytesChunksRef.current;
+    const open = openRxRef.current;
+    for (;;) {
+      const i = q.findIndex(c => c.held);
+      if (i === -1 || q[i].heldAt! > cutoff) break;
+      // Answers come in order: unanswered chunks ahead of it were skipped
+      const c = q.splice(0, i + 1)[i];
+      // Dated when its chunk was read: the line it sits under may have begun long before
+      parserPendingRef.current.set(c.id, { entryId: open && !open.hidden ? open.id : null });
+      parserOutputRef.current([c.held!]);
+    }
   }, []);
 
   // The RX line currently on screen without its EOL. Its bytes stay at the
   // head of bufferRef until the line completes, so break detection always
   // sees the whole line (an EOL split across flushes still matches).
-  const openRxRef = useRef<{ id: string; ansiStart: AnsiState; timestamp: string; shown: number } | null>(null);
+  // `hidden`: tracked but not displayed (parser set to hide raw lines).
+  const openRxRef = useRef<{ id: string; ansiStart: AnsiState; timestamp: string; shown: number; hidden?: boolean } | null>(null);
 
   // ─── Buffer flush ─────────────────────────────────────────────────────────
   // useCallback with stable deps (all reads go through refs) prevents stale closures
@@ -417,15 +614,42 @@ function App() {
 
       const uniqueBreakPoints = Array.from(new Set(breakPoints)).sort((a, b) => a - b);
 
-      // Process segments + collect log lines
-      const logLines: string[] = [];
+      // A finished line: to the parser (if running) and the log file, where
+      // it waits for the parser's answer. `entryId`: its row on screen.
+      const finishRx = (timestamp: string, bytes: number[], text: string, entryId: string | null, end: number) => {
+        if (parserFeedingRef.current && parserRef.current?.mode === 'bytes') placeChunksBefore(end, timestamp);
+        loggedRxRef.current = { end, entryId };
+        const feeding = parserFeedingRef.current && parserRef.current?.mode === 'lines';
+        const slot = pushLog(formatLogLine('rx', bytes, currentViewMode, timestamp), feeding);
+        if (!feeding) return;
+        const id = String(++parserSeqRef.current);
+        parserFeedRef.current.push({ id, ts: timestamp, text, data: bytes });
+        const pending = parserPendingRef.current;
+        pending.set(id, { entryId, slot });
+        // Answers that never come (skipped when the parser fell behind)
+        if (pending.size > 20000) pending.delete(pending.keys().next().value!);
+      };
 
       // Show `bytes` as RX. Updates the open line in place if there is one;
       // `keepOpen` leaves it open for more bytes, otherwise it's finished
       // and written to the log file (stamped with the time the line began).
       const showRx = (bytes: number[], keepOpen: boolean, start: number) => {
         const text = new TextDecoder().decode(Uint8Array.from(bytes));
-        const open = openRxRef.current;
+        let open = openRxRef.current;
+        if (!parserShowRawRef.current && (!open || open.hidden)) {
+          // Only the parser's output is shown: the line is tracked, logged
+          // and parsed, but not displayed
+          const timestamp = open ? open.timestamp : getTimestamp(arrivalOf(start));
+          if (keepOpen) {
+            openRxRef.current = { id: '', ansiStart: DEFAULT_ANSI_STATE, timestamp, shown: bytes.length, hidden: true };
+            return;
+          }
+          openRxRef.current = null;
+          finishRx(timestamp, bytes, text, null, base + start + bytes.length);
+          return;
+        }
+        // Raw lines were turned back on (parser stopped) mid-line: show it as a new line
+        if (open?.hidden) open = openRxRef.current = null;
         if (open) {
           ansiStateRef.current = parseAnsi(text, open.ansiStart).state;
           const updated: LogEntry = { id: open.id, timestamp: open.timestamp, type: 'rx', text, originalData: bytes, ansiStart: open.ansiStart };
@@ -443,13 +667,13 @@ function App() {
             return pushLines(prev, [updated], maxLinesRef.current); // cleared/trimmed meanwhile
           });
           openRxRef.current = keepOpen ? { ...open, shown: bytes.length } : null;
-          if (!keepOpen && isLoggingRef.current) logLines.push(formatLogLine('rx', bytes, currentViewMode, open.timestamp));
+          if (!keepOpen) finishRx(open.timestamp, bytes, text, open.id, base + start + bytes.length);
         } else {
           const entry = addLog(text, 'rx', bytes, arrivalOf(start));
           if (keepOpen) {
             openRxRef.current = { id: entry.id, ansiStart: entry.ansiStart ?? DEFAULT_ANSI_STATE, timestamp: entry.timestamp, shown: bytes.length };
-          } else if (isLoggingRef.current) {
-            logLines.push(formatLogLine('rx', bytes, currentViewMode, entry.timestamp));
+          } else {
+            finishRx(entry.timestamp, bytes, text, entry.id, base + start + bytes.length);
           }
         }
       };
@@ -482,21 +706,16 @@ function App() {
       while (keepFrom < marks.length && marks[keepFrom].end <= rxConsumedRef.current) keepFrom++;
       if (keepFrom > 1) marks.splice(0, keepFrom - 1);
 
-      // Batch write formatted log lines
-      if (logLines.length > 0 && logPathRef.current) {
-        const encoded = Array.from(new TextEncoder().encode(logLines.join('')));
-        try {
-          await invoke('log_to_file', { path: logPathRef.current, data: encoded });
-        } catch (e) {
-          console.error('Failed to log:', e);
-          addLog(`Log Error: ${e}`, 'error');
-          setIsLogging(false);
-        }
+      writeLog();
+      if (parserFeedRef.current.length > 0) {
+        // Never waits: the worker queues (or skips) without blocking the display
+        const lines = parserFeedRef.current.splice(0);
+        parserRef.current?.feed(lines);
       }
     } finally {
       flushInProgressRef.current = false;
     }
-  }, [addLog, setIsLogging]);
+  }, [addLog, pushLog, writeLog, placeChunksBefore]);
 
   // ─── Welcome message + connection status sync (run once on mount) ─────────
   const hasLoggedWelcome = useRef(false);
@@ -534,6 +753,17 @@ function App() {
       rxConsumedRef.current += dropped;
     }
     lastReceiveTime.current = Date.now();
+    // parseBytes: the chunk as read, before line splitting (a frame with
+    // 0D 0A in its payload, or without any EOL, reaches the script intact)
+    const parser = parserRef.current;
+    if (parserFeedingRef.current && parser?.mode === 'bytes' && data.length > 0) {
+      const time = payload.ts ?? Date.now();
+      const id = String(++parserSeqRef.current);
+      const chunks = bytesChunksRef.current;
+      chunks.push({ id, end: rxTotalRef.current });
+      if (chunks.length > 20000) chunks.shift(); // answers that never come (skipped when the parser fell behind)
+      parser.feed([{ id, ts: getTimestamp(time), text: '', data, time, byteMs: payload.byte_ms ?? 0 }]);
+    }
   });
 
   // TX made on the other end of a network share (the sharer's own sends, or
@@ -541,21 +771,166 @@ function App() {
   useTauriEvent<SerialPayload>('remote-tx', (payload) => {
     const bytes = payload.data;
     addLog(new TextDecoder().decode(new Uint8Array(bytes)), 'tx', bytes);
-    if (isLoggingRef.current && logPathRef.current) {
-      const encoded = Array.from(new TextEncoder().encode(formatLogLine('tx', bytes, viewModeRef.current)));
-      invoke('log_to_file', { path: logPathRef.current, data: encoded }).catch(e => console.error('TX log error:', e));
-    }
+    pushLog(formatLogLine('tx', bytes, viewModeRef.current));
   });
+
+  // ─── Live parser: start / stop / output ───────────────────────────────────
+  // parseBytes answers: the ones whose chunk is already covered by logged
+  // lines go out now, under the last of them; the ones whose bytes are in a
+  // line still incomplete wait for it (placeChunksBefore / releaseHeldChunks)
+  const placeBytesOutput = (items: ParserOutputItem[]) => {
+    const q = bytesChunksRef.current;
+    const pending = parserPendingRef.current;
+    const now = Date.now();
+    return items.filter(item => {
+      if (pending.has(item.id)) return true; // its place in the log is waiting
+      const i = q.findIndex(c => c.id === item.id);
+      if (i === -1) return true;
+      const c = q[i];
+      if (loggedRxRef.current.end >= c.end) {
+        q.splice(i, 1);
+        pending.set(item.id, { entryId: loggedRxRef.current.entryId });
+        return true;
+      }
+      c.held = item;
+      c.heldAt = now;
+      return false;
+    });
+  };
+
+  // Started before the port opens. A parser that can't start is reported
+  // but never blocks the connection.
+  const startParser = async () => {
+    parserFeedingRef.current = false;
+    parserRef.current?.kill();
+    parserRef.current = null;
+    for (const p of parserPendingRef.current.values()) if (p.slot) p.slot.ready = true;
+    parserPendingRef.current.clear();
+    bytesChunksRef.current = [];
+    parserShowRawRef.current = true;
+    parserFeedRef.current = [];
+    if (!parserEnabled) {
+      setParserStatus({ state: 'off' });
+      return;
+    }
+    const session = ++parserSessionRef.current;
+    // Through refs: the session outlives the render that started it
+    const current = () => parserSessionRef.current === session;
+    addLog('[PARSER] Starting JavaScript parser…', 'system');
+    try {
+      parserRef.current = await ParserSession.start(parserScript, {
+        onOutput: (items) => {
+          if (!current()) return;
+          if (parserRef.current?.mode === 'bytes') {
+            // The answer can come back before the 16 ms flush has split the
+            // same bytes into lines: split them first
+            flushBuffer('wait');
+            items = placeBytesOutput(items);
+            if (items.length === 0) return;
+          }
+          parserOutputRef.current(items);
+        },
+        onLog: (text) => { if (current()) addParserLine('warning', `[PARSER] ${text}`); },
+        onExit: (error) => { if (current() && parserFeedingRef.current) parserFailedRef.current(error); },
+      });
+      parserFeedingRef.current = true;
+      parserShowRawRef.current = parserShowRaw;
+      setParserStatus({ state: 'running' });
+      const how = parserRef.current.mode === 'bytes' ? ' parseBytes() on raw chunks' : '';
+      addLog(`[PARSER] Running${how}${parserShowRaw ? '' : ' — showing parsed output only'}.`, 'system');
+    } catch (e) {
+      const err = toParserError(e);
+      setParserStatus({ state: 'failed', error: err });
+      addParserLine('parser-error', `Parser not started: ${err.message}`, undefined, err.traceback);
+      addLog('[PARSER] Connecting without parsing.', 'system');
+    }
+  };
+
+  const stopParser = () => {
+    const wasFeeding = parserFeedingRef.current;
+    parserFeedingRef.current = false;
+    parserShowRawRef.current = true;
+    parserFeedRef.current = [];
+    setParserStatus({ state: 'off' });
+    releaseHeldChunks();
+    // Lines already handed over are still parsed for a moment
+    const dropped = parserRef.current?.stop() ?? 0;
+    parserRef.current = null;
+    if (wasFeeding && dropped > 0) addParserLine('warning', `[PARSER] ${dropped} messages were skipped this session because the parser fell behind.`);
+  };
+  // For the reconnect-timeout interval, which outlives the render that created it
+  const stopParserRef = useRef(stopParser);
+  stopParserRef.current = stopParser;
+
+  // The parser can no longer be used: keep the connection, show raw data again
+  const parserFailed = (message: string, detail?: string) => {
+    parserFeedingRef.current = false;
+    parserRef.current = null;
+    releaseHeldChunks();
+    bytesChunksRef.current = [];
+    for (const p of parserPendingRef.current.values()) if (p.slot) p.slot.ready = true;
+    parserPendingRef.current.clear();
+    parserShowRawRef.current = true;
+    parserFeedRef.current = [];
+    setParserStatus({ state: 'failed', error: { message, traceback: detail ?? '' } });
+    addParserLine('parser-error', `Parser stopped: ${message}`, undefined, detail);
+    addLog('[PARSER] The connection stays open; data is shown without parsing.', 'system');
+  };
+  const parserFailedRef = useRef(parserFailed);
+  parserFailedRef.current = parserFailed;
+
+  // parse() results, in batches: shown right under their source line
+  const parserOutput = (items: ParserOutputItem[]) => {
+    let lastError: { message: string; traceback: string } | undefined;
+    const groups: { anchor: string | null; entries: LogEntry[] }[] = [];
+    for (const item of items) {
+      const pending = parserPendingRef.current.get(item.id);
+      parserPendingRef.current.delete(item.id);
+      const anchor = pending?.entryId ?? null;
+      const ts = pending?.tsCap ? earlierTimestamp(item.ts, pending.tsCap) : item.ts;
+      const entries: LogEntry[] = [];
+      let logText = '';
+      const add = (type: 'parsed' | 'parser-error', text: string, detail?: string) => {
+        entries.push({ id: generateId(), timestamp: ts, type, text, detail, source: anchor ?? undefined, ansiStart: DEFAULT_ANSI_STATE });
+        logText += parserLogText(type, text, ts, detail);
+      };
+      if (item.error) {
+        add('parser-error', item.error, item.traceback || undefined);
+        lastError = { message: `${ts}  ${item.error}`, traceback: item.traceback ?? '' };
+      }
+      for (const line of item.out) add('parsed', line);
+      if (entries.length > 0) groups.push({ anchor, entries });
+
+      // Log file: right under the source line, unless that was already written
+      const slot = pending?.slot;
+      if (slot && !slot.written) {
+        slot.after = (slot.after ?? '') + logText;
+        slot.ready = true;
+      } else if (logText) {
+        pushLog(logText);
+      }
+    }
+    insertParserEntries(groups);
+    // One status update per batch, not per error
+    if (lastError) {
+      const err = lastError;
+      setParserStatus(s => s.state === 'running' ? { ...s, lastError: err } : s);
+    }
+  };
+  const parserOutputRef = useRef(parserOutput);
+  parserOutputRef.current = parserOutput;
 
   // ─── Disconnect / reconnect listeners ─────────────────────────────────────
   useTauriEvent('serial-disconnected', () => {
-    flushBuffer('complete'); // close a pending partial line before the notice
+    const flushed = flushBuffer('complete'); // close a pending partial line before the notice
     setIsConnected(false);
     ansiStateRef.current = DEFAULT_ANSI_STATE;
     addLog('[DISCONNECTED] Port unexpectedly closed.', 'error');
 
+    // With auto-reconnect the parser keeps running across the reconnect
     if (!autoReconnectRef.current) {
       invoke('close_port').catch(() => {});
+      flushed.finally(() => stopParser()); // after the last line was handed over
       return;
     }
 
@@ -574,6 +949,7 @@ function App() {
         setIsReconnecting(false);
         setReconnectElapsed(0);
         invoke('close_port').catch(() => {});
+        stopParserRef.current();
         addLog(`[RECONNECT FAILED] Timed out after ${reconnectTimeoutSecRef.current}s.`, 'error');
       }
     }, 1000);
@@ -613,14 +989,11 @@ function App() {
     const interval = setInterval(() => {
       const now = Date.now();
 
-      if (breakModeRef.current === 'timeout' && bufferRef.current.length > 0) {
-        if (now - lastReceiveTime.current > breakAfterTimeoutMsRef.current) {
-          flushBuffer('complete');
-          return;
-        }
-      }
-
-      if (bufferRef.current.length > 0) {
+      const timedOut = breakModeRef.current === 'timeout' && bufferRef.current.length > 0
+        && now - lastReceiveTime.current > breakAfterTimeoutMsRef.current;
+      if (timedOut) {
+        flushBuffer('complete');
+      } else if (bufferRef.current.length > 0) {
         // An incomplete line (no matching EOL yet) is shown once RX has been
         // idle this long, so prompts appear promptly — but as an open line
         // that the rest of the line is appended to, not a line break.
@@ -631,9 +1004,16 @@ function App() {
         const isOversize = bufferRef.current.length > MAX_OPEN_LINE;
         flushBuffer(isStale || isOversize ? 'partial' : 'wait');
       }
+
+      // parseBytes output for a line that isn't ending: shown without it.
+      // After the flush, so the unfinished line it goes under is on screen
+      // first (a hidden window's timer runs far less often than every 16 ms).
+      if (bytesChunksRef.current.length > 0) releaseHeldChunks(now - BYTES_HOLD_MS);
+      // Log lines whose parser answer arrived (or waited long enough)
+      writeLog();
     }, 16);
     return () => clearInterval(interval);
-  }, [flushBuffer]);
+  }, [flushBuffer, writeLog, releaseHeldChunks]);
 
   // ─── Global keyboard shortcuts ────────────────────────────────────────────
   const handleClear = useCallback(() => {
@@ -662,6 +1042,7 @@ function App() {
   // ─── Handlers ─────────────────────────────────────────────────────────────
 
   const handleConnect = async (port: string, baud: number) => {
+    await startParser(); // before the port opens, so no line is missed
     try {
       await invoke('open_port', { portName: port, baudRate: baud, dataBits, stopBits, parity, flowControl, invertRts, invertDtr, invertCts, invertDsr, invertCd, invertRi, rs485PreDelayMs, rs485PostDelayMs, halfDuplexPreDelayMs, halfDuplexPostDelayMs });
       setIsConnected(true);
@@ -669,11 +1050,13 @@ function App() {
       addLog(`Connected to ${port} at ${baud} baud (${dataBits}${parity.charAt(0).toUpperCase()}${stopBits}).`, 'system');
     } catch (e) {
       console.error(e);
+      stopParser();
       addLog(`Failed to connect: ${e}`, 'error');
     }
   };
 
   const handleConnectRemote = async (address: string, token: string) => {
+    await startParser();
     addLog(`Connecting to remote share ${address}...`, 'system');
     try {
       const res = await invoke<RemoteConnectResult>('connect_remote', { address, token });
@@ -685,6 +1068,7 @@ function App() {
         addLog('[REMOTE] The shared serial port is currently disconnected on the remote side.', 'error');
       }
     } catch (e) {
+      stopParser();
       if (String(e) === 'Connection cancelled') addLog('Connection cancelled.', 'system');
       else addLog(`Failed to connect to remote: ${e}`, 'error');
     }
@@ -704,11 +1088,15 @@ function App() {
     setReconnectElapsed(0);
     try {
       await invoke('close_port');
-      flushBuffer('complete');
+      await flushBuffer('complete'); // the last line still reaches the parser
+      stopParser();
       setIsConnected(false);
       ansiStateRef.current = DEFAULT_ANSI_STATE;
       addLog('Disconnected.', 'system');
-    } catch (e) { console.error(e); }
+    } catch (e) {
+      console.error(e);
+      stopParser();
+    }
   };
 
   const handleMacroRun = useCallback(async (command: string, lineEnding?: MacroLineEnding): Promise<boolean> => {
@@ -729,16 +1117,13 @@ function App() {
     try {
       await invoke('send_data', { data: dataBytes });
       addLog(command, 'tx', dataBytes);
-      if (isLoggingRef.current && logPathRef.current) {
-        const encoded = Array.from(new TextEncoder().encode(formatLogLine('tx', dataBytes, viewModeRef.current)));
-        invoke('log_to_file', { path: logPathRef.current, data: encoded }).catch(e => console.error('TX log error:', e));
-      }
+      pushLog(formatLogLine('tx', dataBytes, viewModeRef.current));
       return true;
     } catch (e) {
       addLog(`Failed to send macro: ${e}`, 'error');
       return false;
     }
-  }, [addLog]);
+  }, [addLog, pushLog]);
 
   // ─── Keyboard shortcuts ───────────────────────────────────────────────────
   useEffect(() => {
@@ -780,6 +1165,8 @@ function App() {
         onCancelConnect={handleCancelConnect}
         onDisconnect={handleDisconnect}
         onOpenSettings={() => setIsSettingsOpen(true)}
+        onOpenParser={() => setIsParserOpen(true)}
+        parserEnabled={parserEnabled}
       />
 
       <div className="flex-grow flex overflow-hidden min-h-0">
@@ -826,10 +1213,7 @@ function App() {
         isConnected={isConnected}
         onSend={(text, data) => {
           addLog(text, 'tx', data);
-          if (isLoggingRef.current && logPathRef.current) {
-            const encoded = Array.from(new TextEncoder().encode(formatLogLine('tx', data, viewModeRef.current)));
-            invoke('log_to_file', { path: logPathRef.current, data: encoded }).catch(e => console.error('TX log error:', e));
-          }
+          pushLog(formatLogLine('tx', data, viewModeRef.current));
         }}
       />
 
@@ -838,6 +1222,7 @@ function App() {
         isReconnecting={isReconnecting}
         reconnectElapsed={reconnectElapsed}
         remoteLabel={remoteLabel}
+        parserStatus={parserStatus}
         onOpenSettings={() => setIsSettingsOpen(true)}
         onClear={handleClear}
         onOpenHelp={() => setIsHelpOpen(true)}
@@ -854,6 +1239,11 @@ function App() {
       <HelpOverlay
         isOpen={isHelpOpen}
         onClose={() => setIsHelpOpen(false)}
+      />
+
+      <ParserPanel
+        isOpen={isParserOpen}
+        onClose={() => setIsParserOpen(false)}
       />
     </div>
   );

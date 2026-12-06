@@ -38,6 +38,87 @@
 - 📏 **Configurable Display Limit**: Set the terminal's rolling line buffer from 1,000 to 100,000 lines; auto-scroll keeps following once the cap is reached.
 - ⌨️ **Keyboard Shortcuts**: Press `?` for a full shortcut reference. Shift+Enter / Shift+Click to send without line ending.
 - 🛡️ **Crash Resilient**: Error boundaries prevent a component crash from taking down the whole application.
+- 🧩 **Live JavaScript Parser**: Run your own JavaScript `parse()` function on every received line (or `parseBytes()` on the raw byte stream) and see its output in the log as clearly marked `PARSED` lines. Nothing to install. Works with serial and remote connections.
+
+---
+
+## 🧩 Live JavaScript Parser
+
+The **PARSER** button (next to SETTINGS) opens a script editor. You can edit it only while disconnected.
+
+1. Write or paste a script that defines `parse(line, raw)`. The editor starts with a commented example.
+2. Tick **Enable parser** and press **Save**.
+3. Connect. The parser starts before the port opens, and the status bar shows `PARSER ON`.
+
+The script runs inside ORYX in a sandboxed Web Worker, so there is nothing to install. ORYX passes it every received line, split the same way the terminal splits it (EOL and break settings), and stops it when you disconnect.
+
+### The `parse()` contract
+
+```js
+function parse(line, raw) {   // line: string, raw: Uint8Array
+  return ...;                 // string | string[] | null
+}
+```
+
+- `line`: the decoded text line, including its line ending (e.g. `"\r\n"`).
+- `raw`: the exact bytes received (`Uint8Array`), for binary or hex protocols.
+- Return a string to log one line, an array of strings for several lines, or `null` / `undefined` / `""` to log nothing. Other values (numbers, objects) are logged as text / JSON.
+- Optional: define `setup()`, which runs once when you connect. Top-level variables keep their values between lines, which is useful for reassembling frames that span several lines.
+- `parse()` and `setup()` may be `async`.
+- `console.log()` output appears in the log as amber `[PARSER]` lines, which is handy for debugging.
+
+### Binary protocols: `parseBytes(chunk, ctx)`
+
+Line splitting gets in the way of binary frames: a frame whose payload contains `0D 0A` is cut in two, and a frame without any line ending reaches `parse()` only when the next line arrives. For those, define `parseBytes()` instead of `parse()`:
+
+```js
+let buf = [];
+function parseBytes(chunk, ctx) {   // chunk: Uint8Array, ctx: { time, byteMs }
+  const out = [];
+  for (const b of chunk) {
+    if (b === 0x02) buf = [];       // STX starts a frame
+    buf.push(b);
+    if (b === 0x03 && buf[0] === 0x02) {   // ETX ends it
+      out.push("Frame, " + buf.length + " bytes");
+      buf = [];
+    }
+  }
+  return out;
+}
+```
+
+- `chunk` holds the bytes exactly as they were read from the port, before any line splitting. A frame can be spread over several chunks, so keep partial data in a top-level variable as above.
+- `ctx.time` is when the chunk was read (ms since 1970), and `ctx.byteMs` the wire time of one byte in ms (0 if unknown).
+- If a script defines `parseBytes()`, it is used and `parse()` is ignored. The return value, `setup()`, errors and limits work the same way. The output of a chunk appears under the last raw line that ended in that chunk, on screen and in the log file. If no line ends there (a protocol without line endings), it appears after 100 ms.
+- The terminal still shows and logs the raw data split into lines as usual.
+
+### Example
+
+```js
+function parse(line, raw) {
+  line = line.trim();
+  if (line.startsWith("TEMP:")) {
+    // "TEMP:23.5,HUM:40" -> "Temperature 23.5 °C, humidity 40 %"
+    const f = Object.fromEntries(line.split(",").map(p => p.split(":")));
+    return "Temperature " + f.TEMP + " °C, humidity " + (f.HUM ?? "?") + " %";
+  }
+  if (raw[0] === 0x02) {
+    return "STX frame: " + Array.from(raw, b => b.toString(16).padStart(2, "0")).join(" ");
+  }
+  return null;
+}
+```
+
+### Good to know
+
+- **Sandboxed:** the script runs in a Web Worker: it can't touch your files, the serial port or the ORYX window, and has no `import` / `require`. It has no network access either (`fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource`, `importScripts`, `Worker`, `eval` / `new Function` and `import()` are removed or refused), so received data can't be sent anywhere. Plain JavaScript and the standard built-ins (`JSON`, `Math`, `DataView`, `TextDecoder`, …) are available.
+- **Run test** runs the script once on a sample line (text with escapes such as `\r\n`, or hex). It uses the same mechanism as a live session and needs no connection.
+- **Show raw lines** off: only parsed output and errors are displayed. A received line for which the parser returns nothing does not appear on screen at all; it is still written to the log file, like every raw line. With `parseBytes()`, no raw lines are shown at all.
+- If the script has a syntax error or has no `parse()`, ORYX reports it (with the line number) and connects without parsing.
+- An error thrown inside `parse()` shows a red error line; click **ERROR ▾** to see the stack trace. The parser keeps running. At most 10 errors per second are shown, and ORYX reports how many more were hidden. The same goes for `console.log()`, at most 50 lines per second.
+- One `parse()` call can log at most 200 lines of up to 4,000 characters each; longer output is cut off with a note.
+- If the parser can't keep up, ORYX skips lines instead of slowing the terminal and warns how many were skipped. A `parse()` call that takes more than 1 s logs a warning. After 5 s (e.g. an endless loop) the parser is stopped, and the connection stays open.
+- In the log file, parsed lines are tagged `PRS`, errors `ERR` (with the stack trace indented below) and parser messages `WRN`. Copying selected lines marks them as `[PARSED]` or `[PARSER ERROR]`. The search results panel has a **PARSED** filter.
 
 ---
 
